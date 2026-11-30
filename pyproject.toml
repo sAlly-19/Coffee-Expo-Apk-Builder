@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "coffe-expo-apk-builder"
+version = "0.1.0"
+description = "Build local de APKs Expo no Windows"
+requires-python = ">=3.11"
+dependencies = ["PySide6>=6.7,<7"]
+
+[project.scripts]
+coffe-expo-apk-builder = "coffe_expo_apk_builder.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
