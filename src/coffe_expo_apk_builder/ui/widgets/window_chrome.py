@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QPoint, QPropertyAnimation, QRect, Qt, Signal
+import shiboken6
+from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, Qt, Signal
 from PySide6.QtGui import QColor, QMouseEvent, QPainter
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
@@ -140,21 +141,22 @@ class Sidebar(QFrame):
 
         brand_bar = QFrame()
         brand_bar.setObjectName("SidebarBrandHeader")
-        brand_bar.setFixedHeight(50)
+        brand_bar.setFixedHeight(56)
         brand_layout = QHBoxLayout(brand_bar)
         brand_layout.setContentsMargins(16, 0, 14, 0)
-        brand_layout.setSpacing(10)
-        self.brand_mark = BrandMark(28)
+        brand_layout.setSpacing(11)
+        self.brand_mark = BrandMark(32)
         brand_layout.addWidget(self.brand_mark)
 
         brand_text = QVBoxLayout()
-        brand_text.setContentsMargins(0, 0, 0, 0)
-        brand_text.setSpacing(0)
-        self.brand_name = QLabel("coffe.")
-        self.brand_name.setStyleSheet("font-size: 12pt; font-weight: 750; letter-spacing: -0.3px;")
+        brand_text.setContentsMargins(0, 1, 0, 0)
+        brand_text.setSpacing(1)
+        self.brand_name = QLabel()
+        self.brand_name.setTextFormat(Qt.TextFormat.RichText)
+        self.brand_name.setStyleSheet("font-size: 13pt; font-weight: 800; letter-spacing: -0.4px;")
         self.brand_sub = QLabel("EXPO APK BUILDER")
         self.brand_sub.setProperty("role", "eyebrow")
-        self.brand_sub.setStyleSheet("font-size: 6.8pt; letter-spacing: 1px;")
+        self.brand_sub.setStyleSheet("font-size: 6.6pt; font-weight: 600; letter-spacing: 1.3px;")
         brand_text.addWidget(self.brand_name)
         brand_text.addWidget(self.brand_sub)
         brand_layout.addLayout(brand_text, 1)
@@ -174,6 +176,9 @@ class Sidebar(QFrame):
         nav_layout.setContentsMargins(0, 0, 0, 0)
         nav_layout.setSpacing(4)
         self.nav_slider = _NavSlider(self.nav_container)
+        self._slider_anim = QPropertyAnimation(self.nav_slider, b"geometry", self)
+        self._slider_anim.setDuration(200)
+        self._slider_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         items = (
             ("overview", "Visão geral", "grid"),
@@ -258,10 +263,11 @@ class Sidebar(QFrame):
         meta_row.addWidget(version_label)
         footer_layout.addLayout(meta_row)
         root.addWidget(footer)
+        self.set_theme(self._theme)
 
     def set_reduced_motion(self, reduced: bool) -> None:
         self._reduced_motion = reduced
-        if reduced and self._slider_anim is not None:
+        if reduced and self._slider_anim is not None and shiboken6.isValid(self._slider_anim):
             self._slider_anim.stop()
             self._sync_slider(animate=False)
 
@@ -280,20 +286,22 @@ class Sidebar(QFrame):
             return
         self.nav_slider.show()
         self.nav_slider.lower()
+        anim = self._slider_anim
+        anim_valid = anim is not None and shiboken6.isValid(anim)
         if not animate or self.nav_slider.geometry().width() <= 0:
-            if self._slider_anim is not None:
-                self._slider_anim.stop()
+            if anim_valid:
+                anim.stop()
             self.nav_slider.setGeometry(target_geo)
             return
-        if self._slider_anim is not None:
-            self._slider_anim.stop()
-        anim = QPropertyAnimation(self.nav_slider, b"geometry", self)
-        anim.setDuration(200)
+        if not anim_valid:
+            anim = QPropertyAnimation(self.nav_slider, b"geometry", self)
+            anim.setDuration(200)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._slider_anim = anim
+        anim.stop()
         anim.setStartValue(self.nav_slider.geometry())
         anim.setEndValue(target_geo)
-        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._slider_anim = anim
-        anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
+        anim.start()
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt override
         super().showEvent(event)
@@ -315,6 +323,7 @@ class Sidebar(QFrame):
         self._theme = theme
         c = PALETTES.get(theme, PALETTES["dark"])
         self.brand_mark.set_colors(c["amber"], c["amber_text"])
+        self.brand_name.setText(f'<span style="color:{c["text"]};">Coffee</span><span style="color:{c["amber"]};">.</span>')
         self.project_badge.set_state(theme=theme)
         self.local_dot.set_color(c["green"])
         self.nav_slider.set_theme(theme)
@@ -335,7 +344,6 @@ class TitleBar(QFrame):
         self.setObjectName("TitleBar")
         self.setFixedHeight(50)
         self._theme = "dark"
-        self._simulated = False
         self._drag_origin: QPoint | None = None
 
         layout = QHBoxLayout(self)
@@ -360,7 +368,7 @@ class TitleBar(QFrame):
         pill_layout = QHBoxLayout(self.mode_pill)
         pill_layout.setContentsMargins(10, 4, 10, 4)
         pill_layout.setSpacing(6)
-        self.mode_dot = _StatusDot(PALETTES["dark"]["amber"], 6)
+        self.mode_dot = _StatusDot(PALETTES["dark"]["green"], 6)
         self.mode_label = QLabel("BUILD LOCAL")
         self.mode_label.setStyleSheet("font-size: 7.5pt; font-weight: 700; letter-spacing: 0.6px;")
         pill_layout.addWidget(self.mode_dot)
@@ -404,11 +412,6 @@ class TitleBar(QFrame):
     def set_breadcrumb(self, page_title: str) -> None:
         self.crumb_page.setText(page_title)
 
-    def set_simulated_mode(self, simulated: bool) -> None:
-        self._simulated = simulated
-        self.mode_label.setText("MODO SIMULADO" if simulated else "BUILD LOCAL")
-        self._refresh_styles()
-
     def set_maximized(self, maximized: bool) -> None:
         c = PALETTES.get(self._theme, PALETTES["dark"])
         self.max_button.setIcon(render_icon("restore" if maximized else "maximize", 13, c["sub"], 1.6))
@@ -420,22 +423,13 @@ class TitleBar(QFrame):
 
     def _refresh_styles(self) -> None:
         c = PALETTES.get(self._theme, PALETTES["dark"])
-        if self._simulated:
-            self.mode_pill.setStyleSheet(
-                f"background: {c['amber_bg']}; border: 1px solid {c['amber_border']}; border-radius: 7px;"
-            )
-            self.mode_dot.set_color(c["amber"])
-            self.mode_label.setStyleSheet(
-                f"color: {c['amber']}; font-size: 7.5pt; font-weight: 700; letter-spacing: 0.6px;"
-            )
-        else:
-            self.mode_pill.setStyleSheet(
-                f"background: {c['surface2']}; border: 1px solid {c['line']}; border-radius: 7px;"
-            )
-            self.mode_dot.set_color(c["green"])
-            self.mode_label.setStyleSheet(
-                f"color: {c['sub']}; font-size: 7.5pt; font-weight: 700; letter-spacing: 0.6px;"
-            )
+        self.mode_pill.setStyleSheet(
+            f"background: {c['surface2']}; border: 1px solid {c['line']}; border-radius: 7px;"
+        )
+        self.mode_dot.set_color(c["green"])
+        self.mode_label.setStyleSheet(
+            f"color: {c['sub']}; font-size: 7.5pt; font-weight: 700; letter-spacing: 0.6px;"
+        )
         self.theme_button.setIcon(render_icon("sun" if self._theme == "dark" else "moon", 14, c["amber"], 1.7))
         self.min_button.setIcon(render_icon("minimize", 13, c["sub"], 1.6))
         win = self.window()

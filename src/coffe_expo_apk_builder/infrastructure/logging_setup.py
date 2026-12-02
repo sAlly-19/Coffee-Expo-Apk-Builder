@@ -15,9 +15,17 @@ SECRET_PATTERNS = (
     re.compile(r"(?i)(authorization:\s*(?:bearer|basic)\s+)[^\s]+"),
 )
 USER_PATH_PATTERNS = (
-    re.compile(r"(?i)([A-Z]:\\Users\\)([^\\/\s]+)"),
-    re.compile(r"(?i)(/Users/|/home/)([^/\s]+)"),
+    re.compile(r"(?i)([A-Z]:\\\\Users\\\\)([^\\/\s\"']+)"),
+    re.compile(r"(?i)([A-Z]:\\Users\\)([^\\/\s\"']+)"),
+    re.compile(r"(?i)([A-Z]:/Users/)([^/\s\"']+)"),
+    re.compile(r"(?i)(/Users/|/home/)([^/\s\"']+)"),
 )
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b")
+
+
+def strip_ansi(value: str) -> str:
+    """Remove ANSI escape sequences and stray ESC bytes from subprocess output."""
+    return ANSI_ESCAPE_RE.sub("", value)
 
 
 def sanitize(value: str) -> str:

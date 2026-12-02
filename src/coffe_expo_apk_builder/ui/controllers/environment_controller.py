@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QTimer, QUrl, Qt
+from PySide6.QtCore import QObject, QThread, QTimer, QUrl, Qt
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 
 from coffe_expo_apk_builder.domain.models import Architecture, CheckStatus, EnvironmentReport
@@ -33,6 +33,11 @@ class EnvironmentController(QObject):
         self._diag_started = 0.0
         self._diag_cid = ""
         self._prompted_projects: set[Path] = set()
+        self._active_workers: set[QThread] = set()
+
+    def _track_worker(self, worker: QThread) -> None:
+        self._active_workers.add(worker)
+        worker.finished.connect(lambda w=worker: self._active_workers.discard(w))
 
     def select_project(self) -> None:
         w = self.win
@@ -69,13 +74,13 @@ class EnvironmentController(QObject):
         worker = DiagnosisWorker(
             w.project_root,
             w.preferences,
-            w.storage.gradle_cache,
+            w.effective_gradle_cache_dir(),
             w.export_directory,
             w.effective_toolchains_dir(),
         )
         worker.completed.connect(self._diagnosis_ready)
         worker.failed.connect(self._diagnosis_failed)
-        worker.finished.connect(worker.deleteLater)
+        self._track_worker(worker)
         w.diagnosis_worker = worker
         worker.start()
         w.notify("Verificando Node.js, JDK, SDK Android e Gradle Wrapper.", "blue")
@@ -93,7 +98,7 @@ class EnvironmentController(QObject):
             changed = True
         if changed:
             w.preferences_store.save(w.preferences)
-            w.settings_page.set_values(w.preferences, w.export_directory, w.storage.gradle_cache, w.effective_toolchains_dir())
+            w.settings_page.set_values(w.preferences, w.export_directory, w.effective_gradle_cache_dir(), w.effective_toolchains_dir())
             log_event(w.logger, logging.INFO, "toolchain.auto_selected", operation="auto_select_toolchain", status="saved")
         return changed
 
@@ -163,11 +168,16 @@ class EnvironmentController(QObject):
             w.logger,
             theme=w.preferences.theme,
             reduced_motion=bool(w.preferences.reduced_motion),
+            log_directory=w.storage.logs,
             parent=w,
         )
-        if dialog.exec() == ToolchainSetupDialog.DialogCode.Accepted:
-            payload = dialog.result_payload() or {}
-            if payload.get("success"):
+        accepted = dialog.exec() == ToolchainSetupDialog.DialogCode.Accepted
+        payload = dialog.result_payload() or {}
+        saved_log = payload.get("log_path") or (str(dialog.current_log_path) if dialog.current_log_path else "")
+        dialog.deleteLater()
+        if saved_log and Path(saved_log).is_file():
+            w.last_log_path = Path(saved_log)
+        if accepted and payload.get("success"):
                 if payload.get("java_home"):
                     w.preferences.java_home = payload["java_home"]
                 if payload.get("android_sdk"):
@@ -177,7 +187,7 @@ class EnvironmentController(QObject):
                     chosen_tc = payload["toolchains_root"]
                     w.preferences.toolchains_directory = "" if chosen_tc == default_tc else chosen_tc
                 w.preferences_store.save(w.preferences)
-                w.settings_page.set_values(w.preferences, w.export_directory, w.storage.gradle_cache, w.effective_toolchains_dir())
+                w.settings_page.set_values(w.preferences, w.export_directory, w.effective_gradle_cache_dir(), w.effective_toolchains_dir())
                 w.notify("Ferramentas baixadas e auto-selecionadas com sucesso.", "green")
                 self.refresh_diagnosis()
 
@@ -232,7 +242,7 @@ class EnvironmentController(QObject):
         worker = DevicesWorker(Path(adb_check.path))
         worker.completed.connect(self._devices_ready)
         worker.failed.connect(lambda message: w.notify(f"Falha ao consultar ADB: {message}", "red"))
-        worker.finished.connect(worker.deleteLater)
+        self._track_worker(worker)
         w.devices_worker = worker
         worker.start()
 
@@ -264,7 +274,7 @@ class EnvironmentController(QObject):
         worker = ValidationWorker(chosen, Path(sdk_check.path))
         worker.completed.connect(self._apk_validated)
         worker.failed.connect(lambda message: w.notify(message, "red"))
-        worker.finished.connect(worker.deleteLater)
+        self._track_worker(worker)
         w.validation_worker = worker
         w.notify("Verificando integridade, assinatura e bundle JavaScript.", "blue")
         worker.start()

@@ -4,10 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "coffe-expo-apk-builder"
-version = "0.1.0"
-description = "Build local de APKs Expo no Windows"
+version = "1.0.0"
+description = "Aplicativo desktop Windows para diagnosticar projetos Expo e gerar APKs localmente via Gradle Wrapper sem EAS ou Android Studio."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Café - Sistemas & Softwares" }]
 requires-python = ">=3.11"
 dependencies = ["PySide6>=6.7,<7"]
+
+[project.urls]
+Homepage = "https://github.com/sAlly-19/Coffee-Expo-Apk-Builder"
+Repository = "https://github.com/sAlly-19/Coffee-Expo-Apk-Builder"
+Releases = "https://github.com/sAlly-19/Coffee-Expo-Apk-Builder/releases"
+Issues = "https://github.com/sAlly-19/Coffee-Expo-Apk-Builder/issues"
 
 [project.scripts]
 coffe-expo-apk-builder = "coffe_expo_apk_builder.main:main"

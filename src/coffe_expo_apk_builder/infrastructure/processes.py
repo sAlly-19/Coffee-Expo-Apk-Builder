@@ -5,13 +5,39 @@ import subprocess
 from pathlib import Path
 
 
-def command_for(executable: Path, arguments: list[str]) -> list[str]:
-    """Return a controlled invocation, including Windows batch files with Unicode paths."""
+_CMD_SPECIAL_CHARS = set(" \t;=&|^()%!,\"")
+
+
+def _validate_no_controls(value: str) -> None:
+    if any(ch in value for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Argumento contém caractere de controle não permitido.")
+
+
+def _quote_cmd_arg(value: str) -> str:
+    _validate_no_controls(value)
+    if not value or any(ch in _CMD_SPECIAL_CHARS for ch in value):
+        escaped = value.replace('"', '""')
+        return f'"{escaped}"'
+    return value
+
+
+def batch_command_line(executable: Path, arguments: list[str], *, keep_open: bool = False) -> str:
+    """Build an explicit CreateProcess command line for Windows .bat/.cmd files with spaces or semicolons."""
+    exe_str = str(executable)
+    _validate_no_controls(exe_str)
+    quoted_args = " ".join(_quote_cmd_arg(arg) for arg in arguments)
+    inner = f'chcp 65001>nul & call "{exe_str}"'
+    if quoted_args:
+        inner += f" {quoted_args}"
+    flag = "/k" if keep_open else "/c"
+    comspec = os.environ.get("COMSPEC", "cmd.exe")
+    return f'"{comspec}" /d /s {flag} "{inner}"'
+
+
+def command_for(executable: Path, arguments: list[str]) -> str | list[str]:
+    """Return a controlled invocation, preserving spaces and semicolons for Windows batch files."""
     if os.name == "nt" and executable.suffix.casefold() in {".bat", ".cmd"}:
-        command = f'call "{executable}"'
-        if arguments:
-            command += " " + subprocess.list2cmdline(arguments)
-        return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", command]
+        return batch_command_line(executable, arguments, keep_open=False)
     return [str(executable), *arguments]
 
 

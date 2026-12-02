@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QParallelAnimationGroup, QPoint, QPropertyAnimation
+import shiboken6
+from PySide6.QtCore import QEasingCurve, QParallelAnimationGroup, QPoint, QPropertyAnimation
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QStackedWidget, QWidget
 
 
@@ -44,13 +45,13 @@ class AnimatedStackedWidget(QStackedWidget):
         start_pos = QPoint(0, self._slide_px)
         target.move(start_pos)
 
-        fade = QPropertyAnimation(effect, b"opacity", self)
+        fade = QPropertyAnimation(effect, b"opacity")
         fade.setDuration(self._duration_ms)
         fade.setStartValue(0.25)
         fade.setEndValue(1.0)
         fade.setEasingCurve(QEasingCurve.Type.OutCubic)
 
-        slide = QPropertyAnimation(target, b"pos", self)
+        slide = QPropertyAnimation(target, b"pos")
         slide.setDuration(self._duration_ms)
         slide.setStartValue(start_pos)
         slide.setEndValue(end_pos)
@@ -62,19 +63,28 @@ class AnimatedStackedWidget(QStackedWidget):
         group.finished.connect(lambda t=target: self._cleanup_target(t))
         self._active_group = group
         self._anim_target = target
-        group.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
+        group.start()
 
     def _finish_active_immediately(self) -> None:
-        if self._active_group is not None:
-            self._active_group.stop()
-            self._active_group = None
+        group = self._active_group
+        self._active_group = None
+        if group is not None and shiboken6.isValid(group):
+            try:
+                group.finished.disconnect()
+            except RuntimeError:
+                pass
+            group.stop()
+            group.deleteLater()
         if self._anim_target is not None:
             self._cleanup_target(self._anim_target)
 
     def _cleanup_target(self, target: QWidget) -> None:
-        if target is not None:
+        if target is not None and shiboken6.isValid(target):
             target.move(0, 0)
             target.setGraphicsEffect(None)
         if self._anim_target is target:
             self._anim_target = None
+            group = self._active_group
             self._active_group = None
+            if group is not None and shiboken6.isValid(group):
+                group.deleteLater()

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+import math
+
+from PySide6.QtCore import QPointF, QRectF, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
-from coffe_expo_apk_builder.ui.components import IconBadge, StatusChip, ThinProgressBar
+from coffe_expo_apk_builder.ui.components import ElidedLabel, IconBadge, StatusChip, ThinProgressBar
 from coffe_expo_apk_builder.ui.icons import Icon, render_icon
 from coffe_expo_apk_builder.ui.theme import PALETTES
 
@@ -17,7 +19,13 @@ class ProjectActiveBanner(QFrame):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._theme = "dark"
-        self.setFixedHeight(88)
+        self._reduced_motion = False
+        self._idle_motion = True
+        self._phase = 0.0
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._advance_phase)
+        self.setMinimumHeight(88)
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(18, 12, 18, 12)
@@ -57,16 +65,16 @@ class ProjectActiveBanner(QFrame):
         self.pkg_label.setProperty("role", "mono")
 
         self.path_icon = Icon("folder", 12, PALETTES["dark"]["muted"])
-        self.path_label = QLabel("O app verificará package.json, Expo, Android e Gradle Wrapper.")
+        self.path_label = ElidedLabel("O app verificará package.json, Expo, Android e Gradle Wrapper.", Qt.TextElideMode.ElideMiddle)
         self.path_label.setProperty("role", "mono")
 
         for item in (
             self.sdk_icon, self.sdk_label,
             self.pkg_icon, self.pkg_label,
-            self.path_icon, self.path_label,
+            self.path_icon,
         ):
             meta_row.addWidget(item)
-        meta_row.addStretch(1)
+        meta_row.addWidget(self.path_label, 1)
         left.addLayout(meta_row)
 
         layout.addLayout(left, 1)
@@ -94,6 +102,40 @@ class ProjectActiveBanner(QFrame):
         self.change_button.setIcon(render_icon("folder", 14, c["sub"], 1.7))
         self.update()
 
+    def set_idle_motion(self, active: bool) -> None:
+        """Enable or pause subtle concentric ripple motion while waiting for a build."""
+        self._idle_motion = bool(active)
+        self._sync_timer()
+        self.update()
+
+    def set_reduced_motion(self, reduced: bool) -> None:
+        self._reduced_motion = bool(reduced)
+        self._sync_timer()
+        self.update()
+
+    @property
+    def is_animating(self) -> bool:
+        return self._timer.isActive()
+
+    def _sync_timer(self) -> None:
+        should_run = self._idle_motion and not self._reduced_motion and self.isVisible()
+        if should_run and not self._timer.isActive():
+            self._timer.start()
+        elif not should_run and self._timer.isActive():
+            self._timer.stop()
+
+    def _advance_phase(self) -> None:
+        self._phase = (self._phase + 0.006) % 1.0
+        self.update()
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().showEvent(event)
+        self._sync_timer()
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().hideEvent(event)
+        self._sync_timer()
+
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
         c = PALETTES.get(self._theme, PALETTES["dark"])
         painter = QPainter(self)
@@ -110,14 +152,29 @@ class ProjectActiveBanner(QFrame):
         grad.setColorAt(1.0, QColor(c["banner_c"]))
         painter.fillPath(clip, grad)
 
-        # Subtle concentric radar arcs on the right side matching the reference composition
+        # Smooth concentric radar ripples while idle; clean static rings when building or reduced motion
         center = QPointF(self.width() * 0.72, self.height() * 0.52)
-        ring_color = QColor(c["banner_ring"])
-        ring_color.setAlpha(115)
+        base_color = QColor(c["banner_ring"])
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        for radius in (26.0, 56.0, 88.0, 122.0):
+        if self._idle_motion and not self._reduced_motion:
+            anchor = QColor(base_color)
+            anchor.setAlpha(60)
+            painter.setPen(QPen(anchor, 1.0))
+            painter.drawEllipse(center, 14.0, 14.0)
+            for idx in range(4):
+                t = (self._phase + idx * 0.25) % 1.0
+                radius = 16.0 + t * 126.0
+                alpha = int(125 * math.sin(t * math.pi))
+                ring = QColor(base_color)
+                ring.setAlpha(max(0, min(145, alpha)))
+                painter.setPen(QPen(ring, 1.15))
+                painter.drawEllipse(center, radius, radius)
+        else:
+            ring_color = QColor(base_color)
+            ring_color.setAlpha(115)
             painter.setPen(QPen(ring_color, 1.0))
-            painter.drawEllipse(center, radius, radius)
+            for radius in (26.0, 56.0, 88.0, 122.0):
+                painter.drawEllipse(center, radius, radius)
 
         painter.setClipping(False)
         painter.setPen(QPen(QColor(c["banner_border"]), 1.0))
@@ -174,7 +231,7 @@ class StateHeroBanner(QFrame):
         layout.addWidget(self.progress)
 
         bottom = QHBoxLayout()
-        self.footer_left = QLabel("")
+        self.footer_left = ElidedLabel("")
         self.footer_left.setProperty("role", "muted")
         self.footer_right = QLabel("")
         self.footer_right.setStyleSheet("font-size: 8.5pt; font-weight: 600;")

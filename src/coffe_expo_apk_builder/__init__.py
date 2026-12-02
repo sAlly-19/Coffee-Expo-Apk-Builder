@@ -1,3 +1,3 @@
-"""Coffe Expo Apk Builder."""
+"""Coffee Expo Apk Builder."""
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"

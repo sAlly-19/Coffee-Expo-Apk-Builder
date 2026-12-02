@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -22,7 +24,7 @@ from typing import Callable
 from PySide6.QtCore import QThread, Signal
 
 from coffe_expo_apk_builder.domain.models import CheckStatus, EnvironmentReport
-from coffe_expo_apk_builder.infrastructure.logging_setup import log_event, sanitize
+from coffe_expo_apk_builder.infrastructure.logging_setup import log_event, sanitize, strip_ansi
 from coffe_expo_apk_builder.infrastructure.processes import child_environment, command_for, stop_process_tree
 
 
@@ -95,20 +97,44 @@ def build_provision_plan(report: EnvironmentReport, toolchains_root: Path) -> Pr
 
     sdk_ready = bool(sdk_check and sdk_check.status == CheckStatus.READY and sdk_check.path)
     target_sdk_root = Path(sdk_check.path) if sdk_ready else (toolchains_root / "android-sdk")
-    need_cmdline_tools = (not sdk_ready) or (sdkmanager_check is None or sdkmanager_check.status != CheckStatus.READY)
+    cmdline_on_disk = (
+        bool(list((target_sdk_root / "cmdline-tools").glob("*/bin/sdkmanager.bat")))
+        if target_sdk_root.is_dir()
+        else False
+    )
+    if not sdk_ready:
+        need_cmdline_tools = not cmdline_on_disk
+    elif need_jdk:
+        need_cmdline_tools = not cmdline_on_disk
+    else:
+        need_cmdline_tools = sdkmanager_check is None or sdkmanager_check.status != CheckStatus.READY
 
     packages: list[str] = []
     if not sdk_ready or not (target_sdk_root / "platform-tools" / "adb.exe").is_file():
         packages.append("platform-tools")
 
-    compile_sdk = report.compile_sdk or "35"
-    if (not sdk_ready) or (platform_check is not None and platform_check.required and platform_check.status != CheckStatus.READY):
+    expo_match = re.search(r"(\d+)", report.expo_version or "")
+    expo_major = int(expo_match.group(1)) if expo_match else 0
+    default_sdk = "36" if expo_major >= 55 else "35"
+
+    compile_sdk = report.compile_sdk
+    if not compile_sdk and platform_check and platform_check.version.startswith("android-"):
+        compile_sdk = platform_check.version.removeprefix("android-")
+    if not compile_sdk:
+        compile_sdk = default_sdk
+
+    if (not sdk_ready) or (platform_check is None or platform_check.status != CheckStatus.READY):
         pkg = f"platforms;android-{compile_sdk}"
         if VALID_PACKAGE_RE.fullmatch(pkg):
             packages.append(pkg)
 
-    build_tools_ver = report.build_tools or "35.0.0"
-    if (not sdk_ready) or (build_tools_check is not None and build_tools_check.required and build_tools_check.status != CheckStatus.READY):
+    build_tools_ver = report.build_tools
+    if not build_tools_ver and build_tools_check and re.fullmatch(r"[0-9.]+", build_tools_check.version):
+        build_tools_ver = build_tools_check.version
+    if not build_tools_ver:
+        build_tools_ver = "36.0.0" if int(compile_sdk) >= 36 else "35.0.0"
+
+    if (not sdk_ready) or (build_tools_check is None or build_tools_check.status != CheckStatus.READY):
         pkg = f"build-tools;{build_tools_ver}"
         if VALID_PACKAGE_RE.fullmatch(pkg):
             packages.append(pkg)
@@ -282,10 +308,18 @@ class ToolchainProvisionWorker(QThread):
 
     step_changed = Signal(str)
     progress_changed = Signal(float, str)
+    item_status_changed = Signal(str, str)
     output = Signal(str)
     completed = Signal(dict)
 
-    def __init__(self, plan: ProvisionPlan, destination_root: Path, license_accepted: bool, logger: logging.Logger) -> None:
+    def __init__(
+        self,
+        plan: ProvisionPlan,
+        destination_root: Path,
+        license_accepted: bool,
+        logger: logging.Logger,
+        log_directory: Path | None = None,
+    ) -> None:
         super().__init__()
         self.plan = plan
         self.destination_root = destination_root
@@ -294,35 +328,84 @@ class ToolchainProvisionWorker(QThread):
         self._cancel = threading.Event()
         self._active_proc: subprocess.Popen[str] | None = None
         self.correlation_id = uuid.uuid4().hex[:12]
+        self.log_path = (log_directory / f"provision-{self.correlation_id}.log") if log_directory else None
+        self._last_output_key = ""
+
+    def _emit_output(self, text: str) -> None:
+        clean = sanitize(strip_ansi(text)).strip()
+        if not clean:
+            return
+        dedup_key = re.sub(r"\[[#=\.\-\s]+\]", "[bar]", clean)
+        if dedup_key == self._last_output_key:
+            return
+        self._last_output_key = dedup_key
+        if self.log_path is not None:
+            try:
+                self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                with self.log_path.open("a", encoding="utf-8", errors="replace") as stream:
+                    stream.write(clean + "\n")
+                    stream.flush()
+            except OSError:
+                pass
+        self.output.emit(clean)
 
     def cancel(self) -> None:
         self._cancel.set()
         if self._active_proc is not None:
             threading.Thread(target=stop_process_tree, args=(self._active_proc,), daemon=True).start()
 
-    def _download_file(self, url: str, target_zip: Path, expected_size: int, base_pct: float, span_pct: float, label: str) -> None:
+    def _download_file(
+        self,
+        url: str,
+        target_zip: Path,
+        expected_size: int,
+        base_pct: float,
+        span_pct: float,
+        label: str,
+        opener: Callable[..., object] | None = None,
+    ) -> None:
         _validate_https_url(url)
         target_zip.parent.mkdir(parents=True, exist_ok=True)
         part_path = target_zip.with_suffix(".zip.part")
-        req = urllib.request.Request(url, headers={"User-Agent": "CoffeExpoApkBuilder/0.1"})
-        downloaded = 0
-        with urllib.request.urlopen(req, timeout=45) as resp, part_path.open("wb") as out:
-            total = int(resp.headers.get("Content-Length") or expected_size or 0)
-            while not self._cancel.is_set():
-                chunk = resp.read(1024 * 128)
-                if not chunk:
-                    break
-                out.write(chunk)
-                downloaded += len(chunk)
-                if total > 0:
-                    ratio = min(1.0, downloaded / total)
-                    mb_done = downloaded / (1024 * 1024)
-                    mb_total = total / (1024 * 1024)
-                    self.progress_changed.emit(base_pct + span_pct * ratio, f"Baixando {label}: {mb_done:.1f} / {mb_total:.1f} MB")
-        if self._cancel.is_set():
-            part_path.unlink(missing_ok=True)
-            raise InterruptedError("Download cancelado pelo usuário.")
-        os.replace(part_path, target_zip)
+        open_fn = opener or urllib.request.urlopen
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            req = urllib.request.Request(url, headers={"User-Agent": "CoffeExpoApkBuilder/0.1"})
+            downloaded = 0
+            try:
+                with open_fn(req, timeout=45) as resp, part_path.open("wb") as out:  # type: ignore[call-arg]
+                    total = int(resp.headers.get("Content-Length") or expected_size or 0)
+                    while not self._cancel.is_set():
+                        chunk = resp.read(1024 * 128)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        downloaded += len(chunk)
+                        if total > 0:
+                            ratio = min(1.0, downloaded / total)
+                            mb_done = downloaded / (1024 * 1024)
+                            mb_total = total / (1024 * 1024)
+                            self.progress_changed.emit(
+                                base_pct + span_pct * ratio,
+                                f"Baixando {label}: {mb_done:.1f} / {mb_total:.1f} MB",
+                            )
+                if self._cancel.is_set():
+                    part_path.unlink(missing_ok=True)
+                    raise InterruptedError("Download cancelado pelo usuário.")
+                if total > 0 and downloaded < total:
+                    raise http.client.IncompleteRead(b"", total - downloaded)
+                if downloaded == 0:
+                    raise OSError(f"Download vazio recebido para {label}.")
+                os.replace(part_path, target_zip)
+                return
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as err:
+                part_path.unlink(missing_ok=True)
+                if self._cancel.is_set():
+                    raise InterruptedError("Download cancelado pelo usuário.") from err
+                if attempt >= max_attempts:
+                    raise
+                self._emit_output(f"Conexão oscilou ao baixar {label}; tentando novamente (tentativa {attempt + 1}/{max_attempts})...")
+                time.sleep(1.5)
 
     def _run_sdkmanager(self, sdkmanager: Path, sdk_root: Path, java_home: Path, args: list[str], stdin_text: str | None = None) -> int:
         env = child_environment(java_home, sdk_root)
@@ -349,9 +432,7 @@ class ToolchainProvisionWorker(QThread):
         for line in self._active_proc.stdout:
             if self._cancel.is_set():
                 break
-            clean = sanitize(line.rstrip())
-            if clean:
-                self.output.emit(clean)
+            self._emit_output(line.rstrip())
         code = self._active_proc.wait()
         self._active_proc = None
         return code
@@ -380,10 +461,11 @@ class ToolchainProvisionWorker(QThread):
             temp_dir.mkdir(parents=True, exist_ok=True)
 
             if self.plan.need_jdk:
+                self.item_status_changed.emit("jdk", "running")
                 self.step_changed.emit("Consultando versão oficial do JDK 17 (Eclipse Temurin)...")
                 self.progress_changed.emit(4.0, "Consultando Eclipse Adoptium API...")
                 url, sha256_hex, version_lbl, size_bytes = fetch_temurin_jdk17_asset()
-                self.output.emit(f"JDK 17 selecionado: Temurin {version_lbl}")
+                self._emit_output(f"JDK 17 selecionado: Temurin {version_lbl}")
                 jdk_zip = temp_dir / "temurin-jdk17.zip"
                 self.step_changed.emit("Baixando JDK 17 portátil...")
                 self._download_file(url, jdk_zip, size_bytes, 6.0, 28.0, "JDK 17")
@@ -395,13 +477,15 @@ class ToolchainProvisionWorker(QThread):
                     shutil.rmtree(jdk_target)
                 safe_extract_zip(jdk_zip, jdk_target)
                 java_home = locate_java_home(jdk_target)
-                self.output.emit(f"JDK 17 pronto em {sanitize(str(java_home))}")
+                self.item_status_changed.emit("jdk", "done")
+                self._emit_output(f"JDK 17 pronto em {sanitize(str(java_home))}")
 
             if self._cancel.is_set():
                 raise InterruptedError("Operação cancelada pelo usuário.")
 
             sdkmanager_bat: Path | None = None
             if self.plan.need_cmdline_tools:
+                self.item_status_changed.emit("cmdline-tools", "running")
                 self.step_changed.emit("Consultando Android SDK Command-Line Tools oficial...")
                 self.progress_changed.emit(42.0, "Lendo manifesto oficial do Android SDK...")
                 req = urllib.request.Request(_validate_https_url(GOOGLE_REPO_XML), headers={"User-Agent": "CoffeExpoApkBuilder/0.1"})
@@ -420,7 +504,8 @@ class ToolchainProvisionWorker(QThread):
                 safe_extract_zip(tools_zip, extract_tmp)
                 sdk_root.mkdir(parents=True, exist_ok=True)
                 sdkmanager_bat = normalize_cmdline_tools_dir(extract_tmp, sdk_root)
-                self.output.emit(f"Command-Line Tools instalado em {sanitize(str(sdk_root))}")
+                self.item_status_changed.emit("cmdline-tools", "done")
+                self._emit_output(f"Command-Line Tools instalado em {sanitize(str(sdk_root))}")
             else:
                 candidates = sorted((sdk_root / "cmdline-tools").glob("*/bin/sdkmanager.bat"))
                 sdkmanager_bat = candidates[-1] if candidates else None
@@ -435,11 +520,21 @@ class ToolchainProvisionWorker(QThread):
                     raise ValueError("JDK ou sdkmanager não disponíveis para instalar pacotes do Android SDK.")
                 self.step_changed.emit("Registrando aceite de licenças do Android SDK...")
                 self.progress_changed.emit(72.0, "Confirmando licenças no sdkmanager...")
-                self._run_sdkmanager(sdkmanager_bat, sdk_root, java_home, ["--sdk_root=" + str(sdk_root), "--licenses"], stdin_text="y\n" * 35)
+                lic_code = self._run_sdkmanager(
+                    sdkmanager_bat,
+                    sdk_root,
+                    java_home,
+                    ["--sdk_root=" + str(sdk_root), "--licenses"],
+                    stdin_text="y\n" * 35,
+                )
+                if lic_code != 0 and not self._cancel.is_set():
+                    raise RuntimeError(f"Falha ao registrar licenças do Android SDK (sdkmanager código {lic_code}).")
 
                 if self._cancel.is_set():
-                    raise InterruptedError("Operação cancelado pelo usuário.")
+                    raise InterruptedError("Operação cancelada pelo usuário.")
 
+                for pkg in self.plan.sdk_packages:
+                    self.item_status_changed.emit(pkg, "running")
                 self.step_changed.emit("Instalando pacotes do Android SDK exigidos pelo projeto...")
                 self.progress_changed.emit(78.0, f"Instalando {', '.join(self.plan.sdk_packages)}...")
                 code = self._run_sdkmanager(
@@ -450,12 +545,16 @@ class ToolchainProvisionWorker(QThread):
                 )
                 if code != 0 and not self._cancel.is_set():
                     raise RuntimeError(f"sdkmanager encerrou com código {code}.")
+                if not self._cancel.is_set():
+                    for pkg in self.plan.sdk_packages:
+                        self.item_status_changed.emit(pkg, "done")
 
             if self._cancel.is_set():
                 raise InterruptedError("Operação cancelada pelo usuário.")
 
             self.progress_changed.emit(100.0, "Configuração automática concluída.")
             duration_ms = (time.monotonic() - started) * 1000.0
+            shutil.rmtree(temp_dir, ignore_errors=True)
             log_event(
                 self.logger,
                 logging.INFO,
@@ -471,10 +570,13 @@ class ToolchainProvisionWorker(QThread):
                 "java_home": str(java_home) if java_home else "",
                 "android_sdk": str(sdk_root) if sdk_root else "",
                 "toolchains_root": str(self.destination_root),
+                "log_path": str(self.log_path) if self.log_path else "",
                 "error": "",
             })
         except InterruptedError as err:
             duration_ms = (time.monotonic() - started) * 1000.0
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            self._emit_output(f"Operação cancelada: {err}")
             log_event(
                 self.logger,
                 logging.WARNING,
@@ -484,10 +586,17 @@ class ToolchainProvisionWorker(QThread):
                 duration_ms=duration_ms,
                 correlation_id=self.correlation_id,
             )
-            self.completed.emit({"success": False, "cancelled": True, "error": str(err)})
-        except (OSError, ValueError, RuntimeError, urllib.error.URLError, ET.ParseError, zipfile.BadZipFile) as err:
+            self.completed.emit({
+                "success": False,
+                "cancelled": True,
+                "log_path": str(self.log_path) if self.log_path else "",
+                "error": str(err),
+            })
+        except Exception as err:  # noqa: BLE001 - Never let an exception escape QThread.run()
             duration_ms = (time.monotonic() - started) * 1000.0
-            clean_err = sanitize(str(err))
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            clean_err = sanitize(str(err) or type(err).__name__)
+            self._emit_output(f"Erro no provisionamento ({type(err).__name__}): {clean_err}")
             log_event(
                 self.logger,
                 logging.ERROR,
@@ -496,8 +605,15 @@ class ToolchainProvisionWorker(QThread):
                 status="failed",
                 duration_ms=duration_ms,
                 correlation_id=self.correlation_id,
+                exc_info=True,
                 error=clean_err,
             )
-            self.completed.emit({"success": False, "cancelled": False, "error": clean_err})
+            self.completed.emit({
+                "success": False,
+                "cancelled": False,
+                "log_path": str(self.log_path) if self.log_path else "",
+                "error": clean_err,
+            })
         finally:
-            shutil.rmtree(temp_dir, ignore_errors=True)
+            if temp_dir.exists():
+                shutil.rmtree(temp_dir, ignore_errors=True)

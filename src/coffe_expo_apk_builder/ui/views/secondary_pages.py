@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
@@ -107,8 +108,12 @@ class EnvironmentPage(QWidget):
 
         layout.addWidget(Hairline())
 
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
+        actions_col = QVBoxLayout()
+        actions_col.setContentsMargins(0, 0, 0, 0)
+        actions_col.setSpacing(8)
+
+        tools_row = QHBoxLayout()
+        tools_row.setSpacing(8)
         self.auto_setup_button = QPushButton("Baixar e configurar")
         self.auto_setup_button.setProperty("role", "primary")
         self.auto_setup_button.clicked.connect(self.setup_toolchain)
@@ -118,24 +123,31 @@ class EnvironmentPage(QWidget):
         self.sdk_button.clicked.connect(self.select_sdk)
         self.packages_button = QPushButton("Instalar pacotes SDK")
         self.packages_button.clicked.connect(self.install_sdk)
+        for button in (
+            self.auto_setup_button,
+            self.jdk_button,
+            self.sdk_button,
+            self.packages_button,
+        ):
+            tools_row.addWidget(button)
+        tools_row.addStretch(1)
+
+        project_row = QHBoxLayout()
+        project_row.setSpacing(8)
         self.dependencies_button = QPushButton("Preparar dependências")
         self.dependencies_button.clicked.connect(self.prepare_dependencies)
         self.prebuild_button = QPushButton("Expo Prebuild")
         self.prebuild_button.clicked.connect(self.prebuild)
         self.report_button = QPushButton("Gerar relatório de diagnóstico")
         self.report_button.clicked.connect(self.generate_report)
-        actions.addWidget(self.auto_setup_button)
-        for button in (
-            self.jdk_button,
-            self.sdk_button,
-            self.packages_button,
-            self.dependencies_button,
-            self.prebuild_button,
-        ):
-            actions.addWidget(button)
-        actions.addStretch(1)
-        actions.addWidget(self.report_button)
-        layout.addLayout(actions)
+        project_row.addWidget(self.dependencies_button)
+        project_row.addWidget(self.prebuild_button)
+        project_row.addStretch(1)
+        project_row.addWidget(self.report_button)
+
+        actions_col.addLayout(tools_row)
+        actions_col.addLayout(project_row)
+        layout.addLayout(actions_col)
 
         root.addWidget(panel, 1)
         self.set_theme("dark")
@@ -456,10 +468,15 @@ class DevicesPage(QWidget):
 
 class SettingsPage(QWidget):
     save_preferences = Signal(str, str, str, str, str, bool)
+    memory_mode_changed = Signal(str)
+    auto_update_toggled = Signal(bool)
+    check_updates = Signal()
+    open_update = Signal()
     select_jdk = Signal()
     select_sdk = Signal()
     select_export = Signal()
     select_toolchains = Signal()
+    select_gradle_cache = Signal()
     clear_managed_cache = Signal()
     generate_report = Signal()
 
@@ -566,12 +583,53 @@ class SettingsPage(QWidget):
         motion_row.addWidget(self.reduced_motion_btn)
         layout.addLayout(motion_row)
 
+        mem_row = QHBoxLayout()
+        mem_col = QVBoxLayout()
+        mem_col.setSpacing(1)
+        mem_col.addWidget(QLabel("Modo de memória do build"))
+        mem_hint = QLabel("Limita paralelismo (--max-workers e CMAKE_BUILD_PARALLEL_LEVEL) para evitar erro de RAM/pagefile.")
+        mem_hint.setProperty("role", "muted")
+        mem_col.addWidget(mem_hint)
+        self.mem_auto_button = QPushButton("Automático")
+        self.mem_low_button = QPushButton("Econômico")
+        self.mem_standard_button = QPushButton("Padrão")
+        self.memory_group = QButtonGroup(self)
+        for btn, mode_key in (
+            (self.mem_auto_button, "auto"),
+            (self.mem_low_button, "low"),
+            (self.mem_standard_button, "standard"),
+        ):
+            btn.setCheckable(True)
+            self.memory_group.addButton(btn)
+            btn.clicked.connect(lambda checked=False, m=mode_key: self.memory_mode_changed.emit(m))
+        mem_row.addLayout(mem_col, 1)
+        mem_row.addWidget(self.mem_auto_button)
+        mem_row.addWidget(self.mem_low_button)
+        mem_row.addWidget(self.mem_standard_button)
+        layout.addLayout(mem_row)
+
         layout.addWidget(Hairline())
 
+        cache_bar = QFrame()
+        cache_bar.setObjectName("PathInputBar")
+        cache_row = QHBoxLayout(cache_bar)
+        cache_row.setContentsMargins(12, 7, 8, 7)
         self.cache_path = QLabel("Cache Gradle gerenciado: aguardando inicialização")
         self.cache_path.setProperty("role", "mono")
         self.cache_path.setWordWrap(True)
-        layout.addWidget(self.cache_path)
+        self.select_cache_button = QPushButton("Trocar pasta do cache")
+        self.select_cache_button.clicked.connect(self.select_gradle_cache)
+        cache_row.addWidget(self.cache_path, 1)
+        cache_row.addWidget(self.select_cache_button)
+        layout.addWidget(cache_bar)
+
+        self.cache_path_warning = QLabel(
+            "Aviso Windows (MAX_PATH): esta pasta do cache Gradle é longa (>55 caracteres) e pode causar erro no CMake/Ninja (limite de 260 caracteres). Prefira %LOCALAPPDATA%\\cg ou C:\\cg."
+        )
+        self.cache_path_warning.setProperty("tone", "amber")
+        self.cache_path_warning.setWordWrap(True)
+        self.cache_path_warning.setVisible(False)
+        layout.addWidget(self.cache_path_warning)
 
         info = QLabel(
             "A limpeza afeta somente o cache Gradle dedicado ao Coffe Expo Apk Builder. Não remove caches compartilhados, ferramentas nem arquivos do projeto."
@@ -598,12 +656,58 @@ class SettingsPage(QWidget):
 
         body.addWidget(panel)
 
+        updates_panel = Panel()
+        upd_layout = QVBoxLayout(updates_panel)
+        upd_layout.setContentsMargins(18, 16, 18, 16)
+        upd_layout.setSpacing(10)
+
+        self.updates_header = CardHeader("download", "Atualizações do aplicativo", right_text=f"v{__version__}")
+        upd_layout.addWidget(self.updates_header)
+
+        auto_row = QHBoxLayout()
+        auto_col = QVBoxLayout()
+        auto_col.setSpacing(1)
+        auto_col.addWidget(QLabel("Verificar atualizações ao abrir"))
+        auto_hint = QLabel(
+            "Consulta releases oficiais no GitHub em segundo plano; nenhuma atualização é baixada ou instalada sem confirmação."
+        )
+        auto_hint.setProperty("role", "muted")
+        auto_hint.setWordWrap(True)
+        auto_col.addWidget(auto_hint)
+        self.auto_update_btn = QPushButton("Ativado")
+        self.auto_update_btn.setCheckable(True)
+        self.auto_update_btn.setChecked(True)
+        self.auto_update_btn.toggled.connect(self._on_auto_update_toggled)
+        auto_row.addLayout(auto_col, 1)
+        auto_row.addWidget(self.auto_update_btn)
+        upd_layout.addLayout(auto_row)
+
+        self.update_status_label = QLabel("Canal oficial: GitHub Releases (verificação obrigatória por SHA-256).")
+        self.update_status_label.setProperty("role", "muted")
+        self.update_status_label.setWordWrap(True)
+        upd_layout.addWidget(self.update_status_label)
+
+        upd_actions = QHBoxLayout()
+        upd_actions.setSpacing(10)
+        self.check_updates_button = QPushButton("Verificar atualizações")
+        self.check_updates_button.clicked.connect(self.check_updates)
+        self.open_update_button = QPushButton("Ver atualização")
+        self.open_update_button.setProperty("role", "primary")
+        self.open_update_button.setVisible(False)
+        self.open_update_button.clicked.connect(self.open_update)
+        upd_actions.addWidget(self.check_updates_button)
+        upd_actions.addWidget(self.open_update_button)
+        upd_actions.addStretch(1)
+        upd_layout.addLayout(upd_actions)
+
+        body.addWidget(updates_panel)
+
         about = Panel()
         about_layout = QHBoxLayout(about)
         about_layout.setContentsMargins(18, 14, 18, 14)
         about_col = QVBoxLayout()
         about_col.setSpacing(2)
-        about_title = QLabel("Coffe Expo Apk Builder")
+        about_title = QLabel("Coffee Expo Apk Builder")
         about_title.setProperty("role", "body-strong")
         about_sub = QLabel(f"Versão {__version__} · Café - Sistemas & Softwares")
         about_sub.setProperty("role", "muted")
@@ -619,6 +723,16 @@ class SettingsPage(QWidget):
         outer.addWidget(scroll, 1)
         self.set_theme("dark")
 
+    def _on_auto_update_toggled(self, checked: bool) -> None:
+        self.auto_update_btn.setText("Ativado" if checked else "Desativado")
+        self.auto_update_toggled.emit(checked)
+
+    def set_update_status(self, message: str, *, busy: bool = False, has_update: bool = False) -> None:
+        self.update_status_label.setText(message)
+        self.check_updates_button.setEnabled(not busy)
+        self.check_updates_button.setText("Verificando..." if busy else "Verificar atualizações")
+        self.open_update_button.setVisible(has_update and not busy)
+
     def set_values(self, preferences, export_directory: Path, gradle_cache: Path, toolchains_directory: Path | None = None) -> None:
         self.java_path.setText(f"JDK: {preferences.java_home or 'detectar automaticamente'}")
         self.sdk_path.setText(f"Android SDK: {preferences.android_sdk or 'detectar automaticamente'}")
@@ -626,6 +740,7 @@ class SettingsPage(QWidget):
         resolved_toolchains = preferences.toolchains_directory or (str(toolchains_directory) if toolchains_directory else "padrão do aplicativo")
         self.toolchains_path.setText(f"Ferramentas gerenciadas: {resolved_toolchains}")
         self.cache_path.setText(f"Cache Gradle gerenciado: {gradle_cache}")
+        self.cache_path_warning.setVisible(os.name == "nt" and len(str(gradle_cache)) > 55)
         self.dark_button.setChecked(preferences.theme == "dark")
         self.light_button.setChecked(preferences.theme == "light")
         self.arm64_button.setChecked(preferences.architecture == "arm64-v8a")
@@ -633,6 +748,15 @@ class SettingsPage(QWidget):
         reduced = bool(getattr(preferences, "reduced_motion", False))
         self.reduced_motion_btn.setChecked(reduced)
         self.reduced_motion_btn.setText("Ativado" if reduced else "Desativado")
+        auto_upd = bool(getattr(preferences, "auto_check_updates", True))
+        prev = self.auto_update_btn.blockSignals(True)
+        self.auto_update_btn.setChecked(auto_upd)
+        self.auto_update_btn.setText("Ativado" if auto_upd else "Desativado")
+        self.auto_update_btn.blockSignals(prev)
+        mem_mode = getattr(preferences, "memory_mode", "auto")
+        self.mem_auto_button.setChecked(mem_mode == "auto")
+        self.mem_low_button.setChecked(mem_mode == "low")
+        self.mem_standard_button.setChecked(mem_mode == "standard")
 
     def _save(self) -> None:
         theme = "light" if self.light_button.isChecked() else "dark"
@@ -646,5 +770,8 @@ class SettingsPage(QWidget):
         self._theme = theme
         c = PALETTES.get(theme, PALETTES["dark"])
         self.tools_header.set_theme(theme)
+        self.updates_header.set_theme(theme)
         self.save_button.setIcon(render_icon("check", 13, c["amber_text"], 1.8))
         self.report_button.setIcon(render_icon("download", 13, c["sub"], 1.7))
+        self.check_updates_button.setIcon(render_icon("refresh", 13, c["sub"], 1.7))
+        self.open_update_button.setIcon(render_icon("download", 13, c["amber_text"], 1.8))

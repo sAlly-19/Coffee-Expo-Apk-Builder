@@ -7,7 +7,7 @@ from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from coffe_expo_apk_builder.domain.models import Architecture, CheckStatus, EnvironmentReport
-from coffe_expo_apk_builder.ui.components import CardHeader, Hairline, IconBadge, Panel, RadioIndicator, StatusChip
+from coffe_expo_apk_builder.ui.components import CardHeader, ElidedLabel, Hairline, IconBadge, Panel, RadioIndicator, StatusChip, ThemedCheckBox
 from coffe_expo_apk_builder.ui.icons import Icon, render_icon
 from coffe_expo_apk_builder.ui.theme import PALETTES
 from coffe_expo_apk_builder.ui.views.dashboard_states.shared_cards import DiskSpaceCard
@@ -89,6 +89,7 @@ class SetupView(QWidget):
     show_environment = Signal()
     show_history = Signal()
     setup_toolchain = Signal()
+    low_memory_toggled = Signal(bool)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -112,6 +113,7 @@ class SetupView(QWidget):
         grid.addWidget(self._build_env_card(), 0, 1, Qt.AlignmentFlag.AlignTop)
         grid.addWidget(self._build_recent_card(), 1, 0, Qt.AlignmentFlag.AlignTop)
         self.disk_card = DiskSpaceCard("Espaço disponível", "AGUARDANDO")
+        self.disk_card.setMinimumWidth(0)
         grid.addWidget(self.disk_card, 1, 1, Qt.AlignmentFlag.AlignTop)
         grid.setColumnStretch(0, 7)
         grid.setColumnStretch(1, 4)
@@ -123,6 +125,7 @@ class SetupView(QWidget):
 
     def _build_config_card(self) -> Panel:
         panel = Panel()
+        panel.setMinimumWidth(0)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(16, 13, 16, 13)
         layout.setSpacing(9)
@@ -164,7 +167,7 @@ class SetupView(QWidget):
         path_layout.setContentsMargins(12, 6, 8, 6)
         path_layout.setSpacing(8)
         self.path_icon = Icon("folder", 14)
-        self.export_path = QLabel("AppData\\Local\\Coffe Expo Apk Builder\\APKs")
+        self.export_path = ElidedLabel("AppData\\Local\\Coffe Expo Apk Builder\\APKs", Qt.TextElideMode.ElideMiddle)
         self.export_path.setProperty("role", "mono")
         self.browse_btn = QPushButton()
         self.browse_btn.setProperty("role", "ghost")
@@ -177,6 +180,16 @@ class SetupView(QWidget):
         path_layout.addWidget(self.browse_btn)
         layout.addWidget(path_bar)
 
+        self.low_memory_check = ThemedCheckBox(
+            "Modo econômico de memória (evita queda de RAM no C++ / NDK)",
+            theme=self._theme,
+        )
+        self.low_memory_check.setToolTip(
+            "Limita Gradle e CMake para 1 tarefa por vez (--max-workers=1), reduzindo picos de memória RAM."
+        )
+        self.low_memory_check.toggled.connect(self.low_memory_toggled)
+        layout.addWidget(self.low_memory_check)
+
         layout.addWidget(Hairline())
 
         footer = QHBoxLayout()
@@ -184,9 +197,9 @@ class SetupView(QWidget):
         self.shield_icon = Icon("shield", 16)
         sign_col = QVBoxLayout()
         sign_col.setSpacing(1)
-        self.signing_label = QLabel("Assinatura detectada: aguardando projeto")
+        self.signing_label = ElidedLabel("Assinatura detectada: aguardando projeto")
         self.signing_label.setProperty("role", "muted")
-        self.gradle_sublabel = QLabel("Gradle Wrapper do projeto")
+        self.gradle_sublabel = ElidedLabel("Gradle Wrapper do projeto")
         self.gradle_sublabel.setProperty("role", "muted")
         self.gradle_sublabel.setStyleSheet("font-size: 7.8pt;")
         sign_col.addWidget(self.signing_label)
@@ -209,6 +222,7 @@ class SetupView(QWidget):
 
     def _build_env_card(self) -> Panel:
         panel = Panel()
+        panel.setMinimumWidth(0)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(16, 13, 16, 13)
         layout.setSpacing(8)
@@ -247,6 +261,7 @@ class SetupView(QWidget):
 
     def _build_recent_card(self) -> Panel:
         panel = Panel()
+        panel.setMinimumWidth(0)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(10)
@@ -273,6 +288,11 @@ class SetupView(QWidget):
     def set_architecture(self, arch: Architecture) -> None:
         self.arm64_card.set_selected(arch == Architecture.ARM64)
         self.universal_card.set_selected(arch == Architecture.UNIVERSAL)
+
+    def set_low_memory(self, active: bool) -> None:
+        self.low_memory_check.blockSignals(True)
+        self.low_memory_check.setChecked(bool(active))
+        self.low_memory_check.blockSignals(False)
 
     def set_project(self, root: Path, name: str, expo: str, export_dir: Path, package_id: str = "", signing: str = "chave de debug") -> None:
         self._has_project = True
@@ -315,6 +335,8 @@ class SetupView(QWidget):
                 tone, icon_name, state_text = "green", "check", "Pronto"
             elif check.key == "adb":
                 tone, icon_name, state_text = "amber", "phone", "Opcional"
+            elif check.key == "path-length":
+                tone, icon_name, state_text = "amber", "warning", "Aviso"
             elif check.status == CheckStatus.ACTION:
                 tone, icon_name, state_text = "amber", "layers", "Aguardando SDK"
             elif check.status == CheckStatus.INCOMPATIBLE:
@@ -331,7 +353,7 @@ class SetupView(QWidget):
             name_lbl = QLabel(check.label)
             name_lbl.setProperty("role", "body-strong")
             sub_parts = [part for part in (check.version, check.source or check.detail) if part]
-            sub_lbl = QLabel(" · ".join(sub_parts) or check.detail or "Detectado")
+            sub_lbl = ElidedLabel(" · ".join(sub_parts) or check.detail or "Detectado")
             sub_lbl.setProperty("role", "muted")
             sub_lbl.setStyleSheet("font-size: 7.8pt;")
             col.addWidget(name_lbl)
@@ -388,7 +410,7 @@ class SetupView(QWidget):
             title.setProperty("role", "body-strong")
             detail_text = rec.get("error_summary") or ("APK validado" if ok else "Falha na compilação")
             att = str(rec.get("attempt_id", ""))[:6]
-            sub = QLabel(f"#{att} · {detail_text}" if att else detail_text)
+            sub = ElidedLabel(f"#{att} · {detail_text}" if att else detail_text)
             sub.setProperty("role", "muted")
             sub.setStyleSheet("font-size: 7.8pt;")
             col.addWidget(title)
@@ -412,6 +434,7 @@ class SetupView(QWidget):
         self.disk_card.set_theme(theme)
         self.arm64_card.set_theme(theme)
         self.universal_card.set_theme(theme)
+        self.low_memory_check.set_theme(theme)
         self.path_icon.set_color(c["muted"])
         self.shield_icon.set_color(c["muted"])
         self.browse_btn.setIcon(render_icon("dots", 14, c["sub"], 1.8))

@@ -5,12 +5,12 @@ import os
 import shutil
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, QTimer, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QMainWindow, QVBoxLayout, QWidget
 
 from coffe_expo_apk_builder import __version__
-from coffe_expo_apk_builder.config import PreferencesStore, StoragePaths
+from coffe_expo_apk_builder.config import PreferencesStore, StoragePaths, migrate_legacy_gradle_cache, migrate_legacy_toolchains
 from coffe_expo_apk_builder.domain.models import Architecture, EnvironmentReport
 from coffe_expo_apk_builder.infrastructure.history_store import HistoryStore
 from coffe_expo_apk_builder.infrastructure.logging_setup import configure_logging, log_event
@@ -18,6 +18,8 @@ from coffe_expo_apk_builder.services.project_inspector import ProjectInfo
 from coffe_expo_apk_builder.ui.components import ConfirmDialog
 from coffe_expo_apk_builder.ui.controllers.build_controller import BuildController
 from coffe_expo_apk_builder.ui.controllers.environment_controller import EnvironmentController
+from coffe_expo_apk_builder.ui.controllers.update_controller import UpdateController
+from coffe_expo_apk_builder.ui.icons import render_brand_icon
 from coffe_expo_apk_builder.ui.theme import stylesheet
 from coffe_expo_apk_builder.ui.views.builds_page import BuildsPage
 from coffe_expo_apk_builder.ui.views.dashboard import DashboardPage
@@ -35,7 +37,8 @@ class CoffeMainWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Coffe Expo Apk Builder")
+        self.setWindowTitle("Coffee Expo Apk Builder")
+        self.setWindowIcon(render_brand_icon())
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
         self.setMinimumSize(1080, 700)
         self.resize(1440, 900)
@@ -44,6 +47,8 @@ class CoffeMainWindow(QMainWindow):
         self.storage.ensure()
         self.preferences_store = PreferencesStore(self.storage.preferences)
         self.preferences = self.preferences_store.load()
+        migrate_legacy_toolchains(self.storage, self.preferences, self.preferences_store)
+        migrate_legacy_gradle_cache(self.storage, self.preferences)
         self.export_directory = Path(self.preferences.export_directory) if self.preferences.export_directory else self.storage.apk_exports
         self.history = HistoryStore(self.storage.database)
         self.logger = configure_logging(self.storage.logs)
@@ -59,11 +64,13 @@ class CoffeMainWindow(QMainWindow):
 
         self.build_controller = BuildController(self)
         self.env_controller = EnvironmentController(self)
+        self.update_controller = UpdateController(self)
 
         self._build_shell()
         self._connect_actions()
         self.apply_theme(self.preferences.theme)
         self.dashboard.set_architecture(Architecture(self.preferences.architecture))
+        self.dashboard.set_low_memory(self.preferences.memory_mode == "low")
         reduced = bool(self.preferences.reduced_motion)
         self.sidebar.set_reduced_motion(reduced)
         self.pages.set_reduced_motion(reduced)
@@ -71,7 +78,7 @@ class CoffeMainWindow(QMainWindow):
         self.settings_page.set_values(
             self.preferences,
             self.export_directory,
-            self.storage.gradle_cache,
+            self.effective_gradle_cache_dir(),
             self.effective_toolchains_dir(),
         )
 
@@ -80,6 +87,7 @@ class CoffeMainWindow(QMainWindow):
         self.sidebar.set_history_count(len(records))
         self.navigate("overview")
         QApplication.instance().installEventFilter(self)
+        QTimer.singleShot(1500, self._schedule_startup_update_check)
         log_event(self.logger, logging.INFO, "application.started", operation="startup", status="ready", version=__version__)
 
     def _build_shell(self) -> None:
@@ -134,7 +142,6 @@ class CoffeMainWindow(QMainWindow):
         self.dashboard.select_project.connect(self.env_controller.select_project)
         self.dashboard.select_export.connect(self.select_export_directory)
         self.dashboard.start_build.connect(self.build_controller.start_build)
-        self.dashboard.start_demo.connect(self.build_controller.start_demo)
         self.dashboard.cancel_build.connect(self.build_controller.cancel_active)
         self.dashboard.prepare_dependencies.connect(self.build_controller.prepare_dependencies)
         self.dashboard.prepare_android.connect(self.env_controller.prepare_android_packages)
@@ -147,10 +154,9 @@ class CoffeMainWindow(QMainWindow):
         self.dashboard.install_apk.connect(lambda: self.navigate("devices"))
         self.dashboard.open_log.connect(self.env_controller.open_current_log)
         self.dashboard.setup_toolchain.connect(lambda: self.env_controller.open_toolchain_setup(auto_triggered=False))
-        self.dashboard.simulated_mode_changed.connect(self.titlebar.set_simulated_mode)
+        self.dashboard.low_memory_toggled.connect(lambda active: self.set_memory_mode("low" if active else "auto"))
 
         self.builds_page.start_build.connect(self.build_controller.start_build)
-        self.builds_page.start_demo.connect(self.build_controller.start_demo)
         self.builds_page.cancel_build.connect(self.build_controller.cancel_active)
         self.builds_page.open_log.connect(self.env_controller.open_current_log)
 
@@ -176,7 +182,12 @@ class CoffeMainWindow(QMainWindow):
         self.settings_page.select_sdk.connect(self.select_sdk)
         self.settings_page.select_export.connect(self.select_export_directory)
         self.settings_page.select_toolchains.connect(self.select_toolchains_directory)
+        self.settings_page.select_gradle_cache.connect(self.select_gradle_cache_directory)
         self.settings_page.save_preferences.connect(self.save_preferences)
+        self.settings_page.memory_mode_changed.connect(self.set_memory_mode)
+        self.settings_page.auto_update_toggled.connect(self.set_auto_check_updates)
+        self.settings_page.check_updates.connect(lambda: self.update_controller.check_for_updates(silent=False))
+        self.settings_page.open_update.connect(self.update_controller.open_latest_dialog)
         self.settings_page.clear_managed_cache.connect(self.clear_managed_cache)
         self.settings_page.generate_report.connect(self.env_controller.generate_diagnostic_report)
 
@@ -212,13 +223,16 @@ class CoffeMainWindow(QMainWindow):
     def effective_toolchains_dir(self) -> Path:
         return Path(self.preferences.toolchains_directory) if self.preferences.toolchains_directory else self.storage.toolchains_dir
 
+    def effective_gradle_cache_dir(self) -> Path:
+        return Path(self.preferences.gradle_cache_directory) if self.preferences.gradle_cache_directory else self.storage.gradle_cache
+
     def select_jdk(self) -> None:
         initial = Path(self.preferences.java_home) if self.preferences.java_home else Path("C:/Program Files")
         path = self._choose_directory("Selecionar pasta raiz do JDK", initial)
         if path:
             self.preferences.java_home = str(path)
             self.preferences_store.save(self.preferences)
-            self.settings_page.set_values(self.preferences, self.export_directory, self.storage.gradle_cache, self.effective_toolchains_dir())
+            self.settings_page.set_values(self.preferences, self.export_directory, self.effective_gradle_cache_dir(), self.effective_toolchains_dir())
             self.env_controller.refresh_diagnosis()
 
     def select_sdk(self) -> None:
@@ -227,7 +241,7 @@ class CoffeMainWindow(QMainWindow):
         if path:
             self.preferences.android_sdk = str(path)
             self.preferences_store.save(self.preferences)
-            self.settings_page.set_values(self.preferences, self.export_directory, self.storage.gradle_cache, self.effective_toolchains_dir())
+            self.settings_page.set_values(self.preferences, self.export_directory, self.effective_gradle_cache_dir(), self.effective_toolchains_dir())
             self.env_controller.refresh_diagnosis()
 
     def select_export_directory(self) -> None:
@@ -237,14 +251,23 @@ class CoffeMainWindow(QMainWindow):
             self.preferences.export_directory = str(path)
             self.preferences_store.save(self.preferences)
             self.dashboard.set_export_directory(path)
-            self.settings_page.set_values(self.preferences, path, self.storage.gradle_cache, self.effective_toolchains_dir())
+            self.settings_page.set_values(self.preferences, path, self.effective_gradle_cache_dir(), self.effective_toolchains_dir())
 
     def select_toolchains_directory(self) -> None:
         path = self._choose_directory("Selecionar pasta de ferramentas gerenciadas", self.effective_toolchains_dir())
         if path:
             self.preferences.toolchains_directory = "" if path == self.storage.toolchains_dir else str(path)
             self.preferences_store.save(self.preferences)
-            self.settings_page.set_values(self.preferences, self.export_directory, self.storage.gradle_cache, self.effective_toolchains_dir())
+            self.settings_page.set_values(self.preferences, self.export_directory, self.effective_gradle_cache_dir(), self.effective_toolchains_dir())
+            if self.project_root:
+                self.env_controller.refresh_diagnosis()
+
+    def select_gradle_cache_directory(self) -> None:
+        path = self._choose_directory("Selecionar pasta do cache Gradle", self.effective_gradle_cache_dir())
+        if path:
+            self.preferences.gradle_cache_directory = "" if path == self.storage.gradle_cache else str(path)
+            self.preferences_store.save(self.preferences)
+            self.settings_page.set_values(self.preferences, self.export_directory, self.effective_gradle_cache_dir(), self.effective_toolchains_dir())
             if self.project_root:
                 self.env_controller.refresh_diagnosis()
 
@@ -269,7 +292,7 @@ class CoffeMainWindow(QMainWindow):
         self.settings_page.set_values(
             self.preferences,
             self.export_directory,
-            self.storage.gradle_cache,
+            self.effective_gradle_cache_dir(),
             self.effective_toolchains_dir(),
         )
         self.apply_theme(theme)
@@ -277,6 +300,38 @@ class CoffeMainWindow(QMainWindow):
         self.notify("Preferências salvas localmente.", "green")
         if self.project_root:
             self.env_controller.refresh_diagnosis()
+
+    def set_memory_mode(self, mode: str) -> None:
+        normalized = mode if mode in {"auto", "low", "standard"} else "auto"
+        self.preferences.memory_mode = normalized
+        self.preferences_store.save(self.preferences)
+        self.dashboard.set_low_memory(normalized == "low")
+        self.settings_page.set_values(
+            self.preferences,
+            self.export_directory,
+            self.effective_gradle_cache_dir(),
+            self.effective_toolchains_dir(),
+        )
+        log_event(self.logger, logging.INFO, "preferences.memory_mode_changed", operation="memory_mode", status="ok", memory_mode=normalized)
+
+    def set_auto_check_updates(self, enabled: bool) -> None:
+        self.preferences.auto_check_updates = bool(enabled)
+        self.preferences_store.save(self.preferences)
+        log_event(
+            self.logger,
+            logging.INFO,
+            "preferences.auto_update_changed",
+            operation="auto_update",
+            status="ok",
+            enabled=bool(enabled),
+        )
+
+    def _schedule_startup_update_check(self) -> None:
+        if not self.preferences.auto_check_updates:
+            return
+        if self.testAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen):
+            return
+        self.update_controller.check_for_updates(silent=True)
 
     def apply_theme(self, theme: str) -> None:
         resolved = "light" if theme == "light" else "dark"
@@ -299,7 +354,7 @@ class CoffeMainWindow(QMainWindow):
         self.settings_page.set_values(
             self.preferences,
             self.export_directory,
-            self.storage.gradle_cache,
+            self.effective_gradle_cache_dir(),
             self.effective_toolchains_dir(),
         )
         log_event(self.logger, logging.INFO, "interaction.theme_changed", operation="toggle_theme", status="ok", theme=theme)
@@ -308,16 +363,17 @@ class CoffeMainWindow(QMainWindow):
         if self.build_controller.active_worker:
             self.notify("Aguarde a operação atual antes de limpar o cache.", "amber")
             return
+        cache_dir = self.effective_gradle_cache_dir()
         message = (
-            f"Serão removidos somente os arquivos dentro do cache Gradle dedicado ao app:\n\n{self.storage.gradle_cache}\n\n"
+            f"Serão removidos somente os arquivos dentro do cache Gradle dedicado ao app:\n\n{cache_dir}\n\n"
             "Downloads e tarefas incrementais poderão ser refeitos no próximo build. Nenhum cache compartilhado será tocado."
         )
         if ConfirmDialog("Limpar cache Gradle do aplicativo", message, "Limpar cache", self).exec() != ConfirmDialog.DialogCode.Accepted:
             return
         try:
-            if self.storage.gradle_cache.exists():
-                shutil.rmtree(self.storage.gradle_cache)
-            self.storage.gradle_cache.mkdir(parents=True, exist_ok=True)
+            if cache_dir.exists():
+                shutil.rmtree(cache_dir)
+            cache_dir.mkdir(parents=True, exist_ok=True)
         except OSError as error:
             self.notify(f"Não foi possível limpar o cache: {error}", "red")
             return

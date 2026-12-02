@@ -171,6 +171,41 @@ def draw_icon(
         path.lineTo(20.5, 7.2)
         path.moveTo(12, 12)
         path.lineTo(12, 21.5)
+    elif name == "coffee-cube":
+        # Coffee cup body + handle using outer stroke, plus open crisp centered cube
+        path.moveTo(2.4, 5.2)
+        path.lineTo(16.8, 5.2)
+        path.lineTo(16.8, 13.4)
+        path.quadTo(16.8, 20.2, 11.4, 20.2)
+        path.lineTo(7.8, 20.2)
+        path.quadTo(2.4, 20.2, 2.4, 13.4)
+        path.closeSubpath()
+        # Handle on the right
+        path.moveTo(16.8, 7.8)
+        path.lineTo(19.2, 7.8)
+        path.quadTo(21.6, 7.8, 21.6, 11.3)
+        path.quadTo(21.6, 14.8, 19.2, 14.8)
+        path.lineTo(16.8, 14.8)
+        painter.drawPath(path)
+
+        cube = QPainterPath()
+        cube.moveTo(9.6, 8.3)
+        cube.lineTo(13.6, 10.45)
+        cube.lineTo(13.6, 14.75)
+        cube.lineTo(9.6, 16.9)
+        cube.lineTo(5.6, 14.75)
+        cube.lineTo(5.6, 10.45)
+        cube.closeSubpath()
+        cube.moveTo(5.6, 10.45)
+        cube.lineTo(9.6, 12.6)
+        cube.lineTo(13.6, 10.45)
+        cube.moveTo(9.6, 12.6)
+        cube.lineTo(9.6, 16.9)
+        cube_pen = QPen(color, max(1.1, stroke_width * 0.76), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(cube_pen)
+        painter.drawPath(cube)
+        painter.restore()
+        return
     elif name == "android":
         path.arcMoveTo(QRectF(5.5, 7, 13, 11), 0)
         path.arcTo(QRectF(5.5, 7, 13, 11), 0, 180)
@@ -383,10 +418,45 @@ class Icon(QWidget):
         draw_icon(painter, self.name, float(min(self.width(), self.height())), color, self.stroke_width)
 
 
-class BrandMark(QWidget):
-    """Warm amber rounded-square emblem with a dark geometric layers mark."""
+def paint_brand_mark(painter: QPainter, size: float, bg_color: str = "#e3b37e", fg_color: str = "#1a140d") -> None:
+    """Paint the Coffee Expo Apk Builder rounded-square emblem with the coffee-cube symbol."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    rect = QRectF(0.5, 0.5, size - 1.0, size - 1.0)
+    radius = max(4.0, size * 0.25)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(bg_color))
+    painter.drawRoundedRect(rect, radius, radius)
+    pad = size * 0.12
+    painter.translate(pad, pad)
+    draw_icon(painter, "coffee-cube", size - 2.0 * pad, QColor(fg_color), 1.75)
+    painter.restore()
 
-    def __init__(self, size: int = 28, bg_color: str = "#e3b37e", fg_color: str = "#1a140d", parent=None) -> None:
+
+def render_brand_pixmap(size: int, bg_color: str = "#e3b37e", fg_color: str = "#1a140d", dpr: float = 2.0) -> QPixmap:
+    """Render a high-DPI QPixmap of the brand mark at the given logical size."""
+    pixel_size = max(16, int(round(size * dpr)))
+    pixmap = QPixmap(pixel_size, pixel_size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    pixmap.setDevicePixelRatio(dpr)
+    painter = QPainter(pixmap)
+    paint_brand_mark(painter, float(size), bg_color=bg_color, fg_color=fg_color)
+    painter.end()
+    return pixmap
+
+
+def render_brand_icon(bg_color: str = "#e3b37e", fg_color: str = "#1a140d") -> QIcon:
+    """Build a multi-resolution QIcon for window titlebars, taskbar, and shortcuts."""
+    icon = QIcon()
+    for sz in (16, 24, 32, 48, 64, 128, 256):
+        icon.addPixmap(render_brand_pixmap(sz, bg_color=bg_color, fg_color=fg_color, dpr=1.0))
+    return icon
+
+
+class BrandMark(QWidget):
+    """Warm amber rounded-square emblem with the coffee-cube vector mark."""
+
+    def __init__(self, size: int = 32, bg_color: str = "#e3b37e", fg_color: str = "#1a140d", parent=None) -> None:
         super().__init__(parent)
         self.bg_color = bg_color
         self.fg_color = fg_color
@@ -399,11 +469,4 @@ class BrandMark(QWidget):
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(self.bg_color))
-        painter.drawRoundedRect(rect, 7.0, 7.0)
-        pad = self.width() * 0.22
-        painter.translate(pad, pad)
-        draw_icon(painter, "package", self.width() - 2 * pad, QColor(self.fg_color), 2.1)
+        paint_brand_mark(painter, float(min(self.width(), self.height())), bg_color=self.bg_color, fg_color=self.fg_color)

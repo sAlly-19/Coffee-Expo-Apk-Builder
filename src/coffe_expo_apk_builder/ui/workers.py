@@ -5,6 +5,7 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 
 from coffe_expo_apk_builder.config import UserPreferences
+from coffe_expo_apk_builder.infrastructure.logging_setup import sanitize
 from coffe_expo_apk_builder.services.adb_service import list_devices
 from coffe_expo_apk_builder.services.apk_service import validate_apk
 from coffe_expo_apk_builder.services.environment_service import diagnose
@@ -40,8 +41,8 @@ class DiagnosisWorker(QThread):
                     self.managed_toolchains,
                 )
             )
-        except (OSError, ValueError, RuntimeError) as error:
-            self.failed.emit(str(error))
+        except Exception as error:  # noqa: BLE001 - Never let an exception escape QThread.run()
+            self.failed.emit(sanitize(str(error) or type(error).__name__))
 
 
 class DevicesWorker(QThread):
@@ -55,8 +56,8 @@ class DevicesWorker(QThread):
     def run(self) -> None:
         try:
             self.completed.emit(list_devices(self.adb))
-        except (OSError, RuntimeError, ValueError) as error:
-            self.failed.emit(str(error))
+        except Exception as error:  # noqa: BLE001 - Never let an exception escape QThread.run()
+            self.failed.emit(sanitize(str(error) or type(error).__name__))
 
 
 class ValidationWorker(QThread):
@@ -71,5 +72,5 @@ class ValidationWorker(QThread):
     def run(self) -> None:
         try:
             self.completed.emit(validate_apk(self.apk, self.android_sdk))
-        except (OSError, ValueError, RuntimeError) as error:
-            self.failed.emit(str(error))
+        except Exception as error:  # noqa: BLE001 - Never let an exception escape QThread.run()
+            self.failed.emit(sanitize(str(error) or type(error).__name__))

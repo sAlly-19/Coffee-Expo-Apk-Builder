@@ -4,11 +4,15 @@ __pycache__/
 *$py.class
 *.egg-info/
 .Python
+# Build and packaging outputs
 build/
 dist/
+packaging/build/
+packaging/dist/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.impeccable/
 
 # Virtual environments
 .venv/

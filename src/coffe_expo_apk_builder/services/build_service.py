@@ -13,7 +13,7 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 
 from coffe_expo_apk_builder.domain.models import Architecture, ApkArtifact, BuildRequest
-from coffe_expo_apk_builder.infrastructure.logging_setup import sanitize
+from coffe_expo_apk_builder.infrastructure.logging_setup import sanitize, strip_ansi
 from coffe_expo_apk_builder.infrastructure.processes import child_environment, command_for, stop_process_tree
 from coffe_expo_apk_builder.services.apk_service import validate_apk
 
@@ -45,7 +45,12 @@ class BuildWorker(QThread):
         args = [f":{request.module}:assembleRelease"]
         if request.architecture == Architecture.ARM64:
             args.append("-PreactNativeArchitectures=arm64-v8a")
+        if request.max_workers:
+            args.append(f"--max-workers={request.max_workers}")
         command = command_for(wrapper, args)
+        env = dict(request.environment or child_environment(request.java_home, request.android_sdk))
+        if request.cmake_parallel_level:
+            env["CMAKE_BUILD_PARALLEL_LEVEL"] = str(request.cmake_parallel_level)
         before = {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in (request.project_root / "android" / request.module / "build" / "outputs" / "apk").rglob("*.apk")} if (request.project_root / "android" / request.module / "build" / "outputs" / "apk").exists() else {}
         started = time.monotonic()
         exit_code: int | None = None
@@ -55,11 +60,11 @@ class BuildWorker(QThread):
             self.logger.info("build.start attempt=%s project=%s architecture=%s", request.attempt_id, request.project_root.name, request.architecture.value)
             self.output.emit(f"Iniciando {args[0]} com o Gradle Wrapper do projeto.")
             with log_path.open("a", encoding="utf-8", errors="replace") as log:
-                self._process = subprocess.Popen(command, cwd=request.project_root / "android", env=request.environment or child_environment(request.java_home, request.android_sdk), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1, creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+                self._process = subprocess.Popen(command, cwd=request.project_root / "android", env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1, creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
                 self.process_started.emit(self._process.pid)
                 assert self._process.stdout is not None
                 for line in self._process.stdout:
-                    clean = sanitize(line.rstrip())
+                    clean = sanitize(strip_ansi(line.rstrip()))
                     self._output_lines.append(clean)
                     log.write(clean + "\n")
                     log.flush()
@@ -87,8 +92,8 @@ class BuildWorker(QThread):
                         summary = "O APK foi encontrado, mas não pôde ser validado. Consulte o log completo."
                     elif not any(item.installable for item in artifacts):
                         summary = "Build concluído, mas nenhum APK passou pela validação de assinatura e bundle JavaScript."
-        except (OSError, subprocess.SubprocessError) as error:
-            summary = f"Não foi possível iniciar ou acompanhar o Gradle: {sanitize(str(error))}"
+        except Exception as error:  # noqa: BLE001 - Never let an exception escape QThread.run()
+            summary = f"Não foi possível iniciar ou acompanhar o Gradle: {sanitize(str(error) or type(error).__name__)}"
             self.logger.exception("build.process.error attempt=%s", request.attempt_id)
         finally:
             elapsed = round(time.monotonic() - started, 3)
@@ -98,6 +103,35 @@ class BuildWorker(QThread):
     @staticmethod
     def _classify_error(output: str, exit_code: int) -> str:
         text = output.casefold()
+        if any(
+            marker in text
+            for marker in (
+                "filename longer than 260",
+                "longer than 260 characters",
+                "cmake_object_path_max",
+                "path too long",
+            )
+        ):
+            return (
+                "Caminho de arquivo excedeu o limite de 260 caracteres do Windows (MAX_PATH) no CMake/Ninja. "
+                "Use uma pasta curta para o cache Gradle em Configurações (ex.: %LOCALAPPDATA%\\cg ou C:\\cg) ou mova o projeto para um caminho mais curto."
+            )
+        if any(
+            marker in text
+            for marker in (
+                "llvm error: out of memory",
+                "allocation failed",
+                "arquivo de pagina",
+                "paging file",
+                "0xe06d7363",
+                "outofmemoryerror",
+                "cannot allocate memory",
+            )
+        ):
+            return (
+                "Memória RAM ou arquivo de paginação do Windows insuficiente durante a compilação nativa C++ "
+                "(CMake/NDK). Ative o Modo econômico de memória e feche aplicativos pesados antes de tentar novamente."
+            )
         if "no space left" in text or "disk full" in text or "there is not enough space" in text:
             return "Espaço insuficiente no volume usado pelo build. Libere espaço no volume indicado no diagnóstico."
         if "unsupported class file major version" in text or "requires jdk" in text or "jdk 17" in text:
@@ -109,26 +143,3 @@ class BuildWorker(QThread):
         if "corrupt" in text and ("cache" in text or "zip" in text):
             return "O Gradle sinalizou possível cache corrompido. A limpeza dirigida deve ser confirmada em Preferências."
         return f"Falha de compilação na etapa reportada pelo Gradle (código {exit_code}). Abra o log completo para ver o primeiro erro."
-
-
-class DemoWorker(QThread):
-    output = Signal(str)
-    completed = Signal(object)
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._cancel_requested = threading.Event()
-
-    def cancel(self) -> None:
-        self._cancel_requested.set()
-
-    def run(self) -> None:
-        stages = ("Configurando projeto de demonstração", "Compilando bibliotecas nativas", "Gerando bundle ilustrativo", "Empacotando demonstração")
-        started = time.monotonic()
-        for index, stage in enumerate(stages):
-            if self._cancel_requested.is_set():
-                self.completed.emit({"elapsed": round(time.monotonic() - started, 2), "cancelled": True, "summary": "Prévia demonstrativa cancelada. Nenhum comando Gradle foi executado."})
-                return
-            self.output.emit(f"[SIMULAÇÃO] {stage} ({index + 1}/{len(stages)})")
-            time.sleep(0.8)
-        self.completed.emit({"elapsed": round(time.monotonic() - started, 2), "cancelled": False, "summary": "Prévia concluída. Nenhum comando Gradle foi executado e nenhum APK foi gerado."})

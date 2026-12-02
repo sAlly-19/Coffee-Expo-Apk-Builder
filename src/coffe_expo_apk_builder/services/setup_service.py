@@ -11,7 +11,7 @@ from PySide6.QtCore import QThread, Signal
 
 from coffe_expo_apk_builder.domain.models import EnvironmentReport
 from coffe_expo_apk_builder.infrastructure.logging_setup import sanitize
-from coffe_expo_apk_builder.infrastructure.processes import command_for, stop_process_tree
+from coffe_expo_apk_builder.infrastructure.processes import batch_command_line, command_for, stop_process_tree
 from coffe_expo_apk_builder.services.project_inspector import ProjectInfo
 
 
@@ -19,7 +19,7 @@ class CommandWorker(QThread):
     output = Signal(str)
     completed = Signal(object)
 
-    def __init__(self, command: list[str], cwd: Path, log_path: Path, label: str) -> None:
+    def __init__(self, command: str | list[str], cwd: Path, log_path: Path, label: str) -> None:
         super().__init__()
         self.command = command
         self.cwd = cwd
@@ -47,12 +47,12 @@ class CommandWorker(QThread):
                     log.flush()
                     self.output.emit(clean)
                 code = self._process.wait()
-        except (OSError, subprocess.SubprocessError) as exception:
-            error = sanitize(str(exception))
+        except Exception as exception:  # noqa: BLE001 - Never let an exception escape QThread.run()
+            error = sanitize(str(exception) or type(exception).__name__)
         self.completed.emit({"exit_code": code, "cancelled": self._cancel_requested.is_set(), "error": error, "log_path": str(self.log_path), "label": self.label})
 
 
-def dependency_command(project: ProjectInfo) -> list[str]:
+def dependency_command(project: ProjectInfo) -> str | list[str]:
     manager = project.package_manager
     if manager == "npm":
         return command_for(Path(shutil.which("npm") or "npm.cmd"), ["ci"])
@@ -65,7 +65,7 @@ def dependency_command(project: ProjectInfo) -> list[str]:
     raise ValueError("Não foi possível identificar um gerenciador e lockfile compatíveis.")
 
 
-def prebuild_command(project: ProjectInfo) -> list[str]:
+def prebuild_command(project: ProjectInfo) -> str | list[str]:
     executable = Path(shutil.which("npx") or "npx.cmd")
     return command_for(executable, ["expo", "prebuild", "--platform", "android"])
 
@@ -89,7 +89,6 @@ def open_sdkmanager_install(sdkmanager: Path, sdk_root: Path, packages: list[str
         raise ValueError("A lista de pacotes contém um identificador não reconhecido.")
     arguments = ["--sdk_root", str(sdk_root), "--install", *packages]
     if os.name == "nt":
-        command = f'call "{sdkmanager}" ' + subprocess.list2cmdline(arguments)
-        subprocess.Popen([os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/k", command], creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+        subprocess.Popen(batch_command_line(sdkmanager, arguments, keep_open=True), creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
     else:
         subprocess.Popen(command_for(sdkmanager, arguments), start_new_session=True)

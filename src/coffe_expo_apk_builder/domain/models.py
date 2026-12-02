@@ -83,6 +83,8 @@ class BuildRequest:
     export_directory: Path
     log_directory: Path
     environment: dict[str, str]
+    max_workers: int | None = None
+    cmake_parallel_level: int | None = None
     started_at: str = field(default_factory=utc_now)
 
 

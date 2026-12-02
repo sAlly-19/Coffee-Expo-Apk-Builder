@@ -2,9 +2,21 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QPointF, QRectF, QTimer, Qt
+from PySide6.QtCore import QPointF, QRectF, QSize, QTimer, Qt
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPen, QRadialGradient
-from PySide6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QStyle,
+    QStyleOptionButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 from coffe_expo_apk_builder.ui.icons import Icon
 from coffe_expo_apk_builder.ui.theme import PALETTES
@@ -453,3 +465,77 @@ def section_heading(title: str, description: str = "") -> QWidget:
         sub.setWordWrap(True)
         layout.addWidget(sub)
     return wrapper
+
+
+class ThemedCheckBox(QCheckBox):
+    """QCheckBox with crisp vector checkmark painted on the checked indicator."""
+
+    def __init__(self, text: str = "", theme: str = "dark", parent=None) -> None:
+        super().__init__(text, parent)
+        self._theme = "light" if theme == "light" else "dark"
+
+    def set_theme(self, theme: str) -> None:
+        self._theme = "light" if theme == "light" else "dark"
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().paintEvent(event)
+        if not self.isChecked():
+            return
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
+        rect = QRectF(self.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, opt, self))
+        if rect.width() <= 0 or rect.height() <= 0:
+            return
+        c = PALETTES.get(self._theme, PALETTES["dark"])
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor(c["amber_text"]), 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        w, h = rect.width(), rect.height()
+        p1 = QPointF(rect.left() + w * 0.25, rect.top() + h * 0.52)
+        p2 = QPointF(rect.left() + w * 0.43, rect.top() + h * 0.70)
+        p3 = QPointF(rect.left() + w * 0.77, rect.top() + h * 0.32)
+        painter.drawPolyline([p1, p2, p3])
+
+
+class ElidedLabel(QLabel):
+    """Single-line QLabel that cleanly elides overflowing text without expanding grid layouts."""
+
+    def __init__(
+        self,
+        text: str = "",
+        elide_mode: Qt.TextElideMode = Qt.TextElideMode.ElideRight,
+        parent=None,
+    ) -> None:
+        super().__init__(text, parent)
+        self._full_text = text
+        self._elide_mode = elide_mode
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(0)
+        self._apply_elide()
+
+    def full_text(self) -> str:
+        return self._full_text
+
+    def setText(self, text: str) -> None:  # noqa: N802 - Qt override
+        self._full_text = text
+        self._apply_elide()
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt override
+        hint = super().minimumSizeHint()
+        return QSize(0, hint.height())
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().resizeEvent(event)
+        self._apply_elide()
+
+    def _apply_elide(self) -> None:
+        width = self.contentsRect().width()
+        if width <= 8:
+            super().setText(self._full_text)
+            self.setToolTip("")
+            return
+        elided = self.fontMetrics().elidedText(self._full_text, self._elide_mode, width)
+        super().setText(elided)
+        self.setToolTip(self._full_text if elided != self._full_text else "")

@@ -9,27 +9,56 @@ from pathlib import Path
 from coffe_expo_apk_builder.config import UserPreferences
 from coffe_expo_apk_builder.domain.models import CheckStatus, EnvironmentReport, ToolCheck
 from coffe_expo_apk_builder.services.project_inspector import ProjectInfo, inspect_project
-from coffe_expo_apk_builder.infrastructure.processes import command_for
+from coffe_expo_apk_builder.infrastructure.processes import child_environment, command_for
 
 
-def _run_version(command: list[str], timeout: float = 5) -> tuple[str, int | None]:
+def _run_version(command: list[str], timeout: float = 5, env: dict[str, str] | None = None) -> tuple[str, int | None]:
     try:
         executable = Path(command[0])
         invocation = command_for(executable, command[1:]) if executable.suffix.casefold() in {".bat", ".cmd"} else command
-        result = subprocess.run(invocation, capture_output=True, text=True, errors="replace", timeout=timeout, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        result = subprocess.run(
+            invocation,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
         return (result.stdout + "\n" + result.stderr).strip(), result.returncode
     except (OSError, subprocess.TimeoutExpired):
         return "", None
 
 
-def _tool_check(key: str, label: str, executable: Path | None, args: list[str], required: bool, source: str = "PATH") -> ToolCheck:
+def _tool_check(
+    key: str,
+    label: str,
+    executable: Path | None,
+    args: list[str],
+    required: bool,
+    source: str = "PATH",
+    env: dict[str, str] | None = None,
+    timeout: float = 5,
+) -> ToolCheck:
     if not executable:
         return ToolCheck(key, label, CheckStatus.MISSING if required else CheckStatus.OPTIONAL, detail="Ferramenta não encontrada.", required=required, action=f"select:{key}" if key in {"jdk", "sdk", "adb"} else "")
-    output, code = _run_version([str(executable), *args])
+    output, code = _run_version([str(executable), *args], timeout=timeout, env=env)
     match = re.search(r"(?:v|version\s+|java version\s+|openjdk\s+)(\d+(?:\.\d+)*(?:_[0-9]+)?)", output, re.IGNORECASE)
     version = match.group(1) if match else (output.splitlines()[0][:100] if output else "Versão indisponível")
     status = CheckStatus.READY if code == 0 else CheckStatus.INCOMPATIBLE
     return ToolCheck(key, label, status, version=version, path=str(executable), source=source, detail="" if code == 0 else "O comando não concluiu corretamente.", required=required)
+
+
+def _legacy_toolchains_root() -> Path:
+    return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Coffe" / "Coffe Expo Apk Builder" / "toolchains"
+
+
+def _fallback_android_targets(expo_version: str) -> tuple[str, str]:
+    match = re.search(r"(\d+)", expo_version or "")
+    major = int(match.group(1)) if match else 0
+    return ("36", "36.0.0") if major >= 55 else ("35", "35.0.0")
 
 
 def _resolve_toolchains_root(preferences: UserPreferences, managed_cache: Path | None, managed_toolchains: Path | None) -> Path:
@@ -37,23 +66,31 @@ def _resolve_toolchains_root(preferences: UserPreferences, managed_cache: Path |
         return Path(preferences.toolchains_directory)
     if managed_toolchains is not None:
         return managed_toolchains
+    if os.name == "nt":
+        return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "CoffeApkBuilder" / "toolchains"
     if managed_cache is not None:
         return managed_cache.parent / "toolchains"
-    return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Coffe" / "Coffe Expo Apk Builder" / "toolchains"
+    return _legacy_toolchains_root()
 
 
 def _java_candidates(preferences: UserPreferences, project: ProjectInfo, toolchains_root: Path) -> list[tuple[Path, str]]:
     values: list[tuple[Path, str]] = []
     if preferences.java_home:
         values.append((Path(preferences.java_home), "Preferência do aplicativo"))
-    if toolchains_root.is_dir():
-        for child in sorted(toolchains_root.glob("*jdk*"), reverse=True):
-            if (child / "bin" / "java.exe").is_file():
-                values.append((child, "Gerenciado pelo Coffe"))
-            elif child.is_dir():
-                for nested in child.iterdir():
-                    if nested.is_dir() and (nested / "bin" / "java.exe").is_file():
-                        values.append((nested, "Gerenciado pelo Coffe"))
+    roots_to_scan: list[tuple[Path, str]] = [(toolchains_root, "Gerenciado pelo Coffe")]
+    if not preferences.toolchains_directory:
+        legacy = _legacy_toolchains_root()
+        if legacy != toolchains_root:
+            roots_to_scan.append((legacy, "Cache legado do Coffe"))
+    for scan_root, label in roots_to_scan:
+        if scan_root.is_dir():
+            for child in sorted(scan_root.glob("*jdk*"), reverse=True):
+                if (child / "bin" / "java.exe").is_file():
+                    values.append((child, label))
+                elif child.is_dir():
+                    for nested in child.iterdir():
+                        if nested.is_dir() and (nested / "bin" / "java.exe").is_file():
+                            values.append((nested, label))
     gradle_properties = project.root / "android" / "gradle.properties"
     if gradle_properties.exists():
         match = re.search(r"(?m)^org\.gradle\.java\.home\s*=\s*(.+)$", gradle_properties.read_text(encoding="utf-8", errors="replace"))
@@ -102,6 +139,10 @@ def _sdk_candidates(preferences: UserPreferences, project: ProjectInfo, toolchai
     managed_sdk = toolchains_root / "android-sdk"
     if managed_sdk.is_dir():
         values.append((managed_sdk, "Gerenciado pelo Coffe"))
+    if not preferences.toolchains_directory:
+        legacy_sdk = _legacy_toolchains_root() / "android-sdk"
+        if legacy_sdk != managed_sdk and legacy_sdk.is_dir():
+            values.append((legacy_sdk, "Cache legado do Coffe"))
     local_properties = project.root / "android" / "local.properties"
     if local_properties.exists():
         match = re.search(r"(?m)^\s*sdk\.dir\s*=\s*(.+)$", local_properties.read_text(encoding="utf-8", errors="replace"))
@@ -159,16 +200,44 @@ def diagnose(
         java_check = ToolCheck("jdk", "JDK 17 ou superior", CheckStatus.MISSING, path=path or "", source="PATH" if path else "", detail="Selecione ou baixe um JDK 17 compatível. Java 8 não é suficiente.", required=True, action="select:jdk")
     checks.append(java_check)
 
+    detected_java_home = (
+        Path(java_check.path).parent.parent
+        if java_check.status == CheckStatus.READY and java_check.path
+        else None
+    )
+    fallback_sdk, fallback_bt = _fallback_android_targets(project.expo_version)
+
     sdk_path, sdk_source = next(((path, source) for path, source in _sdk_candidates(preferences, project, toolchains_root) if path.is_dir()), (None, ""))
     sdk_check = ToolCheck("sdk", "Android SDK", CheckStatus.READY if sdk_path else CheckStatus.MISSING, path=str(sdk_path) if sdk_path else "", source=sdk_source, detail="" if sdk_path else "Selecione ou baixe o Android SDK automaticamente.", required=True, action="select:sdk")
     checks.append(sdk_check)
 
     if sdk_path:
-        platform = f"android-{project.compile_sdk}" if project.compile_sdk else ""
-        platform_path = sdk_path / "platforms" / platform if platform else None
-        checks.append(ToolCheck("platform", "Plataforma Android", CheckStatus.READY if platform_path and platform_path.is_dir() else CheckStatus.MISSING, version=platform or "Não identificada", path=str(platform_path) if platform_path else "", source="Configuração Gradle do projeto", detail="Plataforma de compilação do projeto.", required=bool(platform), action="sdkmanager" if platform else ""))
-        build_path = sdk_path / "build-tools" / project.build_tools if project.build_tools else None
-        checks.append(ToolCheck("build-tools", "Android Build Tools", CheckStatus.READY if build_path and build_path.is_dir() else CheckStatus.MISSING, version=project.build_tools or "Não identificada", path=str(build_path) if build_path else "", source="Configuração Gradle do projeto", detail="Ferramentas de build exigidas pelo projeto.", required=bool(project.build_tools), action="sdkmanager" if project.build_tools else ""))
+        sdk_env = child_environment(detected_java_home, sdk_path) if detected_java_home else None
+        if project.compile_sdk:
+            platform = f"android-{project.compile_sdk}"
+            platform_path = sdk_path / "platforms" / platform
+            checks.append(ToolCheck("platform", "Plataforma Android", CheckStatus.READY if platform_path.is_dir() else CheckStatus.MISSING, version=platform, path=str(platform_path), source="Configuração Gradle do projeto", detail="Plataforma de compilação do projeto.", required=True, action="sdkmanager"))
+        else:
+            platforms_dir = sdk_path / "platforms"
+            installed_platforms = sorted((p for p in platforms_dir.glob("android-*") if p.is_dir()), key=lambda p: p.name) if platforms_dir.is_dir() else []
+            if installed_platforms:
+                latest_plat = installed_platforms[-1]
+                checks.append(ToolCheck("platform", "Plataforma Android", CheckStatus.READY, version=latest_plat.name, path=str(latest_plat), source="Detectada no SDK", detail="Plataforma instalada disponível para o build.", required=True))
+            else:
+                checks.append(ToolCheck("platform", "Plataforma Android", CheckStatus.MISSING, version=f"android-{fallback_sdk}", path="", source="Compatível com Expo", detail="Nenhuma plataforma Android instalada no SDK.", required=True, action="sdkmanager"))
+
+        if project.build_tools:
+            build_path = sdk_path / "build-tools" / project.build_tools
+            checks.append(ToolCheck("build-tools", "Android Build Tools", CheckStatus.READY if build_path.is_dir() else CheckStatus.MISSING, version=project.build_tools, path=str(build_path), source="Configuração Gradle do projeto", detail="Ferramentas de build exigidas pelo projeto.", required=True, action="sdkmanager"))
+        else:
+            bt_dir = sdk_path / "build-tools"
+            installed_bt = sorted((p for p in bt_dir.iterdir() if p.is_dir()), key=lambda p: p.name) if bt_dir.is_dir() else []
+            if installed_bt:
+                latest_bt = installed_bt[-1]
+                checks.append(ToolCheck("build-tools", "Android Build Tools", CheckStatus.READY, version=latest_bt.name, path=str(latest_bt), source="Detectado no SDK", detail="Ferramentas de build disponíveis.", required=True))
+            else:
+                checks.append(ToolCheck("build-tools", "Android Build Tools", CheckStatus.MISSING, version=fallback_bt, path="", source="Compatível com Expo", detail="Nenhum Android Build Tools instalado no SDK.", required=True, action="sdkmanager"))
+
         ndk_path = sdk_path / "ndk" / project.ndk_version if project.ndk_version else None
         checks.append(ToolCheck("ndk", "Android NDK", CheckStatus.READY if ndk_path and ndk_path.is_dir() else CheckStatus.MISSING, version=project.ndk_version or "Não exigido", path=str(ndk_path) if ndk_path else "", source="Configuração Gradle do projeto", detail="Dependência nativa do projeto.", required=bool(project.ndk_version), action="sdkmanager" if project.ndk_version else ""))
         for key, label, path_name, args in (("sdkmanager", "SDK Manager", "cmdline-tools", ["--version"]), ("apksigner", "APK Signer", "build-tools", ["version"]), ("aapt", "AAPT", "build-tools", ["version"])):
@@ -179,11 +248,11 @@ def diagnose(
             else:
                 variants = sorted((sdk_path / "build-tools").glob(f"*/{key}.exe"))
                 executable = variants[-1] if variants else None
-            checks.append(_tool_check(key, label, executable, args, False))
+            checks.append(_tool_check(key, label, executable, args, False, source=sdk_source or "Android SDK", env=sdk_env, timeout=15 if key == "sdkmanager" else 5))
     else:
         checks.extend((
-            ToolCheck("platform", "Plataforma Android", CheckStatus.ACTION, version=f"android-{project.compile_sdk}" if project.compile_sdk else "Será detectada com o SDK", detail="Baixe ou selecione o Android SDK para instalar.", required=bool(project.compile_sdk), action="select:sdk"),
-            ToolCheck("build-tools", "Android Build Tools", CheckStatus.ACTION, version=project.build_tools or "Será detectada com o SDK", detail="Baixe ou selecione o Android SDK para instalar.", required=bool(project.build_tools), action="select:sdk"),
+            ToolCheck("platform", "Plataforma Android", CheckStatus.ACTION, version=f"android-{project.compile_sdk or fallback_sdk}", detail="Baixe ou selecione o Android SDK para instalar.", required=True, action="select:sdk"),
+            ToolCheck("build-tools", "Android Build Tools", CheckStatus.ACTION, version=project.build_tools or fallback_bt, detail="Baixe ou selecione o Android SDK para instalar.", required=True, action="select:sdk"),
         ))
         if project.ndk_version:
             checks.append(ToolCheck("ndk", "Android NDK", CheckStatus.ACTION, version=project.ndk_version, detail="Baixe ou selecione o Android SDK para instalar.", required=True, action="select:sdk"))
@@ -206,8 +275,31 @@ def diagnose(
     if not node:
         blockers.append("Node.js não encontrado no PATH.")
 
+    default_cache = (
+        Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "cg"
+        if os.name == "nt"
+        else Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Coffe" / "Coffe Expo Apk Builder" / "gradle-cache"
+    )
+    effective_cache = managed_cache or default_cache
+    if os.name == "nt":
+        project_len = len(str(project.root))
+        cache_len = len(str(effective_cache))
+        if project_len > 75 or cache_len > 55:
+            checks.append(
+                ToolCheck(
+                    "path-length",
+                    "Comprimento de caminhos (Windows)",
+                    CheckStatus.ACTION,
+                    version=f"Projeto {project_len} · Cache {cache_len} chars",
+                    path=str(effective_cache if cache_len > 55 else project.root),
+                    source="Limite MAX_PATH (260)",
+                    detail="Caminho longo pode causar erro no CMake/Ninja (260 caracteres). Prefira pasta curta para o projeto ou troque o cache em Configurações.",
+                    required=False,
+                )
+            )
+
     disk_free: dict[str, int] = {}
-    volumes = {project.root, sdk_path or toolchains_root, managed_cache or (Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Coffe" / "Coffe Expo Apk Builder" / "gradle-cache"), export_directory or project.root}
+    volumes = {project.root, sdk_path or toolchains_root, effective_cache, export_directory or project.root}
     for location in volumes:
         try:
             usage = shutil.disk_usage(location if location.exists() else location.anchor)

@@ -22,7 +22,6 @@ class BuildsPage(QWidget):
     """Dedicated Compilações view for monitoring, filtering, and exporting Gradle output."""
 
     start_build = Signal()
-    start_demo = Signal()
     cancel_build = Signal()
     open_log = Signal()
 
@@ -98,7 +97,7 @@ class BuildsPage(QWidget):
         self.console.setReadOnly(True)
         self.console.setMaximumBlockCount(1500)
         self.console.setMinimumHeight(340)
-        self.console.setPlaceholderText("Inicie uma compilação ou prévia demonstrativa para acompanhar a saída completa.")
+        self.console.setPlaceholderText("Inicie uma compilação para acompanhar a saída completa do Gradle Wrapper.")
         box_layout.addWidget(self.console)
         layout.addWidget(box, 1)
 
@@ -110,14 +109,11 @@ class BuildsPage(QWidget):
         self.build_btn.setProperty("role", "primary")
         self.build_btn.setEnabled(False)
         self.build_btn.clicked.connect(self.start_build)
-        self.demo_btn = QPushButton("Executar prévia demonstrativa")
-        self.demo_btn.clicked.connect(self.start_demo)
         self.cancel_btn = QPushButton("Cancelar execução")
         self.cancel_btn.setProperty("role", "danger")
         self.cancel_btn.setVisible(False)
         self.cancel_btn.clicked.connect(self.cancel_build)
         actions.addWidget(self.build_btn)
-        actions.addWidget(self.demo_btn)
         actions.addStretch(1)
         actions.addWidget(self.cancel_btn)
         layout.addLayout(actions)
@@ -128,12 +124,11 @@ class BuildsPage(QWidget):
     def set_can_build(self, enabled: bool) -> None:
         self.build_btn.setEnabled(enabled and not self.cancel_btn.isVisible())
 
-    def set_busy(self, active: bool, simulated: bool = False) -> None:
+    def set_busy(self, active: bool) -> None:
         self.build_btn.setVisible(not active)
-        self.demo_btn.setEnabled(not active)
         self.cancel_btn.setVisible(active)
         if active:
-            self.state_chip.setText("Simulação ativa" if simulated else "Compilando")
+            self.state_chip.setText("Compilando")
             self.state_chip.set_tone("amber")
             self.stream_label.setText("SAÍDA DO GRADLE · streaming")
             self.open_log_btn.setEnabled(True)

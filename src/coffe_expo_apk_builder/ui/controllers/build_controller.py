@@ -7,17 +7,18 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, QTimer
 
+from coffe_expo_apk_builder.config import resolve_build_parallelism
 from coffe_expo_apk_builder.domain.models import Architecture, BuildRequest, BuildRun, RunStatus, utc_now
-from coffe_expo_apk_builder.infrastructure.logging_setup import log_event, sanitize
+from coffe_expo_apk_builder.infrastructure.logging_setup import log_event, sanitize, strip_ansi
 from coffe_expo_apk_builder.infrastructure.processes import child_environment
-from coffe_expo_apk_builder.services.build_service import BuildWorker, DemoWorker
+from coffe_expo_apk_builder.services.build_service import BuildWorker
 from coffe_expo_apk_builder.services.project_inspector import inspect_project
 from coffe_expo_apk_builder.services.setup_service import CommandWorker, dependency_command, prebuild_command
 from coffe_expo_apk_builder.ui.components import ConfirmDialog
 
 
 class BuildController(QObject):
-    """Coordinates Gradle builds, demo runs, and setup commands outside the UI thread."""
+    """Coordinates Gradle builds and setup commands outside the UI thread."""
 
     def __init__(self, window) -> None:
         super().__init__(window)
@@ -67,7 +68,10 @@ class BuildController(QObject):
         java_home = Path(java_check.path).parent.parent
         sdk_root = Path(sdk_check.path)
         environment = child_environment(java_home, sdk_root)
-        environment["GRADLE_USER_HOME"] = str(w.storage.gradle_cache)
+        environment["GRADLE_USER_HOME"] = str(w.effective_gradle_cache_dir())
+        max_workers, cmake_parallel = resolve_build_parallelism(getattr(w.preferences, "memory_mode", "auto"))
+        if cmake_parallel:
+            environment["CMAKE_BUILD_PARALLEL_LEVEL"] = str(cmake_parallel)
 
         attempt_id = uuid.uuid4().hex[:12]
         self.correlation_id = attempt_id
@@ -101,6 +105,8 @@ class BuildController(QObject):
             w.export_directory,
             w.storage.logs,
             environment,
+            max_workers=max_workers,
+            cmake_parallel_level=cmake_parallel,
         )
         worker = BuildWorker(request, w.logger)
         worker.output.connect(self._process_output)
@@ -128,58 +134,10 @@ class BuildController(QObject):
             status="started",
             correlation_id=attempt_id,
             architecture=architecture.value,
+            memory_mode=getattr(w.preferences, "memory_mode", "auto"),
+            max_workers=max_workers or "default",
+            cmake_parallel_level=cmake_parallel or "default",
         )
-
-    def start_demo(self) -> None:
-        w = self.win
-        if self.active_worker:
-            return
-        attempt_id = uuid.uuid4().hex[:12]
-        self.correlation_id = attempt_id
-        root = w.project_root or Path.cwd()
-        name = w.project_info.name if w.project_info else "Projeto ilustrativo"
-        log_path = w.storage.logs / f"{attempt_id}-demo.log"
-        run = BuildRun(
-            attempt_id,
-            root,
-            name,
-            Architecture(w.dashboard.current_architecture),
-            RunStatus.RUNNING,
-            utc_now(),
-            log_path,
-            simulated=True,
-            command_label="Prévia demonstrativa (sem Gradle)",
-        )
-        self.active_run = run
-        w.last_log_path = log_path
-        w.history.save(run)
-        w.dashboard.clear_artifact("Prévia demonstrativa; nenhum APK real foi criado.")
-        w.dashboard.console.clear()
-        w.builds_page.clear_output()
-        w.dashboard.log_button.setEnabled(True)
-        w.dashboard.set_busy(True, simulated=True)
-        w.builds_page.set_busy(True, simulated=True)
-        w.dashboard.append_output("PRÉVIA DEMONSTRATIVA — nenhum APK será criado.")
-        w.builds_page.append_output("PRÉVIA DEMONSTRATIVA — nenhum APK será criado.")
-        w.navigate("overview")
-
-        worker = DemoWorker()
-        worker.output.connect(self._process_output)
-        worker.completed.connect(self._demo_completed)
-        worker.finished.connect(lambda: self._worker_finished(worker))
-        self.active_worker = worker
-        self.active_kind = "demo"
-        self.started_clock = time.monotonic()
-        self.timer.start()
-        log_event(
-            w.logger,
-            logging.INFO,
-            "demo.requested",
-            operation="demo_preview",
-            status="started",
-            correlation_id=attempt_id,
-        )
-        worker.start()
 
     def start_command(self, command: list[str], cwd: Path, kind: str, log_name: str, label: str) -> None:
         w = self.win
@@ -244,8 +202,6 @@ class BuildController(QObject):
             return
         if self.active_kind == "build" and isinstance(worker, BuildWorker):
             worker.cancel()
-        elif self.active_kind == "demo" and isinstance(worker, DemoWorker):
-            worker.cancel()
         elif isinstance(worker, CommandWorker):
             worker.cancel()
         msg = "Cancelamento solicitado para o processo iniciado pelo aplicativo."
@@ -291,16 +247,13 @@ class BuildController(QObject):
         )
 
     def _process_output(self, line: str) -> None:
-        self.output_buffer.append(line)
+        clean_line = sanitize(strip_ansi(line))
+        self.output_buffer.append(clean_line)
         if len(self.output_buffer) >= 50:
             self._flush_output()
         elif not self.output_timer.isActive():
             self.output_timer.start()
-        if self.active_run and self.active_run.simulated:
-            self.active_run.log_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.active_run.log_path.open("a", encoding="utf-8") as stream:
-                stream.write(sanitize(line) + "\n")
-        self.win.dashboard.set_build_progress(line)
+        self.win.dashboard.set_build_progress(clean_line)
 
     def _build_process_started(self, process_id: int) -> None:
         if self.active_run:
@@ -364,39 +317,6 @@ class BuildController(QObject):
             artifact_count=len(run.artifacts),
         )
         w.notify(summary, tone)
-        records = w.history.list_runs()
-        w.history_page.set_records(records)
-        w.dashboard.set_recent_runs(records)
-        w.sidebar.set_history_count(len(records))
-        w.finish_close_if_requested()
-
-    def _demo_completed(self, result: dict) -> None:
-        w = self.win
-        self.timer.stop()
-        self._flush_output()
-        run = self.active_run
-        if not run:
-            return
-        duration_ms = (time.monotonic() - self.started_clock) * 1000.0 if self.started_clock else 0.0
-        run.ended_at = utc_now()
-        run.status = RunStatus.CANCELLED if result.get("cancelled") else RunStatus.DEMO
-        run.error_summary = result.get("summary", "")
-        w.history.save(run)
-        w.dashboard.set_busy(False)
-        w.builds_page.set_busy(False)
-        w.dashboard.set_summary(run.error_summary, "amber" if result.get("cancelled") else "blue")
-        w.dashboard.set_artifact(None, simulated=True)
-        w.last_log_path = run.log_path
-        log_event(
-            w.logger,
-            logging.INFO,
-            "demo.completed",
-            operation="demo_preview",
-            status=run.status.value,
-            duration_ms=duration_ms,
-            correlation_id=run.attempt_id,
-        )
-        w.notify(run.error_summary, "amber" if result.get("cancelled") else "blue")
         records = w.history.list_runs()
         w.history_page.set_records(records)
         w.dashboard.set_recent_runs(records)

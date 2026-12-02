@@ -69,6 +69,8 @@ def build_diagnostic_payload(
     """Assemble a sanitized diagnostic report payload separating observed facts from hypotheses."""
     events = _read_recent_events(log_directory / "application.jsonl")
     timeline_summary = _summarize_timeline(events)
+    provision_logs = sorted(log_directory.glob("provision-*.log")) if log_directory.is_dir() else []
+    latest_provision_log = sanitize(str(provision_logs[-1])) if provision_logs else ""
 
     observed_checks = [
         {
@@ -108,10 +110,12 @@ def build_diagnostic_payload(
             "theme": (preferences_summary or {}).get("theme", "dark"),
             "architecture": (preferences_summary or {}).get("architecture", "arm64-v8a"),
             "reduced_motion": bool((preferences_summary or {}).get("reduced_motion", False)),
+            "memory_mode": (preferences_summary or {}).get("memory_mode", "auto"),
         },
         "observed_facts": {
             "checks": observed_checks,
             "blockers": observed_blockers,
+            "latest_provision_log": latest_provision_log,
             "free_space_bytes": report.disk_free if report else {},
             "recent_attempts": [
                 {
@@ -160,6 +164,11 @@ def format_diagnostic_text(payload: dict[str, Any]) -> str:
         lines.append("BLOQUEIOS DETECTADOS")
         for blocker in blockers:
             lines.append(f"- {blocker}")
+
+    prov_log = facts.get("latest_provision_log")
+    if prov_log:
+        lines.append("")
+        lines.append(f"LOG DE PROVISIONAMENTO MAIS RECENTE: {prov_log}")
 
     hypotheses = payload.get("analysis", {}).get("possible_causes", [])
     if hypotheses:

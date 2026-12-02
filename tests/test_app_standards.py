@@ -5,28 +5,44 @@ import json
 import logging
 import os
 import re
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtCore import QEventLoop, QTimer, Qt
+from PySide6.QtWidgets import QApplication, QDialog, QLabel, QWidget
 
-from coffe_expo_apk_builder.config import StoragePaths
+from coffe_expo_apk_builder.config import (
+    PreferencesStore,
+    StoragePaths,
+    UserPreferences,
+    migrate_legacy_gradle_cache,
+    migrate_legacy_toolchains,
+    resolve_build_parallelism,
+)
 from coffe_expo_apk_builder.domain.models import CheckStatus, EnvironmentReport, ToolCheck
 from coffe_expo_apk_builder.infrastructure.diagnostic_report import export_diagnostic_report
-from coffe_expo_apk_builder.infrastructure.logging_setup import configure_logging, log_event, sanitize
+from coffe_expo_apk_builder.infrastructure.logging_setup import configure_logging, log_event, sanitize, strip_ansi
+from coffe_expo_apk_builder.infrastructure.processes import command_for
+from coffe_expo_apk_builder.services.build_service import BuildWorker
+from coffe_expo_apk_builder.services.environment_service import diagnose
 from coffe_expo_apk_builder.services.project_inspector import inspect_project
 from coffe_expo_apk_builder.services.toolchain_provisioner import (
+    ToolchainProvisionWorker,
     build_provision_plan,
     normalize_cmdline_tools_dir,
     parse_cmdline_tools_xml,
     safe_extract_zip,
     verify_checksum,
 )
-from coffe_expo_apk_builder.ui.components import ThinProgressBar
+from coffe_expo_apk_builder.ui.components import ThemedCheckBox, ThinProgressBar
 from coffe_expo_apk_builder.ui.main_window import CoffeMainWindow
+from coffe_expo_apk_builder.ui.views.dashboard import DashboardPage
+from coffe_expo_apk_builder.ui.views.secondary_pages import EnvironmentPage
 from coffe_expo_apk_builder.ui.widgets.animated_stack import AnimatedStackedWidget
 from coffe_expo_apk_builder.ui.widgets.file_browser import FileBrowserDialog
 from coffe_expo_apk_builder.ui.widgets.toolchain_setup_dialog import ToolchainSetupDialog
@@ -160,11 +176,24 @@ class CafeStandardTests(unittest.TestCase):
         self.assertTrue(win.dashboard.setup_view.isVisible())
         self.assertFalse(win.dashboard.setup_view.banner.isHidden())
 
+        # Simulated controls must be completely removed in v1.0.0
+        self.assertFalse(hasattr(win.dashboard, "demo_button"))
+        self.assertFalse(hasattr(win.dashboard, "state_buttons"))
+        self.assertFalse(hasattr(win.dashboard, "select_preview_state"))
+        self.assertFalse(hasattr(win.builds_page, "demo_btn"))
+
         for state in ("compiling", "failure", "success", "setup"):
-            win.dashboard.select_preview_state(state)
+            win.dashboard._apply_state(state)
             self.app.processEvents()
             self.assertEqual(win.dashboard.current_state, state)
             self.assertEqual(win.dashboard.setup_view.isVisible(), state == "setup")
+            self.assertEqual(win.dashboard.new_build_button.isVisible(), state == "success")
+
+        win.dashboard._apply_state("success")
+        self.app.processEvents()
+        win.dashboard.new_build_button.click()
+        self.app.processEvents()
+        self.assertEqual(win.dashboard.current_state, "setup")
 
         win.apply_theme("light")
         self.app.processEvents()
@@ -174,7 +203,8 @@ class CafeStandardTests(unittest.TestCase):
         win.close()
 
     def test_no_emojis_or_native_dialogs_in_source(self) -> None:
-        src_root = Path(__file__).resolve().parents[1] / "src" / "coffe_expo_apk_builder"
+        repo_root = Path(__file__).resolve().parents[1]
+        src_root = repo_root / "src" / "coffe_expo_apk_builder"
         for py_file in src_root.rglob("*.py"):
             content = py_file.read_text(encoding="utf-8")
             self.assertFalse(EMOJI_RE.search(content), f"Emoji found in {py_file}")
@@ -184,6 +214,12 @@ class CafeStandardTests(unittest.TestCase):
             self.assertNotIn("window.alert", content)
             self.assertNotIn("window.confirm", content)
             self.assertNotIn("window.prompt", content)
+        for doc_or_pkg in (
+            list((repo_root / "packaging").glob("*.py"))
+            + list((repo_root / "packaging").glob("*.iss"))
+            + [repo_root / "README.md", repo_root / "CHANGELOG.md"]
+        ):
+            self.assertFalse(EMOJI_RE.search(doc_or_pkg.read_text(encoding="utf-8")), f"Emoji found in {doc_or_pkg}")
 
     def test_file_browser_expo_badge_hidden_filter_and_save(self) -> None:
         workspace = self.tmp_path / "projects"
@@ -330,21 +366,770 @@ class CafeStandardTests(unittest.TestCase):
         self.assertIn("platforms;android-36", plan.sdk_packages)
         self.assertIn("build-tools;36.0.0", plan.sdk_packages)
 
+        from types import SimpleNamespace
+        from unittest import mock
+
         logger = configure_logging(self.tmp_path / "logs")
-        dlg = ToolchainSetupDialog(plan, logger, theme="dark")
+        with mock.patch(
+            "coffe_expo_apk_builder.ui.widgets.toolchain_setup_dialog.shutil.disk_usage",
+            return_value=SimpleNamespace(free=50 * 1024**3, total=100 * 1024**3, used=50 * 1024**3),
+        ):
+            dlg = ToolchainSetupDialog(plan, logger, theme="dark", reduced_motion=True)
         dlg.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        dlg.resize(660, 560)
         dlg.show()
         self.app.processEvents()
+        self.assertEqual(len(dlg._review_row_widgets), 5)
+        for i in range(len(dlg._review_row_widgets) - 1):
+            self.assertLess(dlg._review_row_widgets[i].geometry().bottom(), dlg._review_row_widgets[i + 1].geometry().top())
+
+        self.assertIsInstance(dlg.license_check, ThemedCheckBox)
         self.assertFalse(dlg.start_btn.isEnabled())
         dlg.license_check.setChecked(True)
         self.app.processEvents()
         self.assertTrue(dlg.start_btn.isEnabled())
+        self.assertFalse(dlg.license_check.grab().isNull())
+
         dlg.set_theme("light")
+        self.app.processEvents()
+        self.assertFalse(dlg.license_check.grab().isNull())
+
+        dlg.enter_live_stage_preview(
+            step_text="Baixando Android Command-Line Tools...",
+            detail_text="Baixando Command-Line Tools: 50.9 / 147.8 MB",
+            pct=52.0,
+            item_states={"jdk": "done", "cmdline-tools": "running"},
+            log_lines=["JDK 17 selecionado: Temurin 17.0.21+9", "Baixando Command-Line Tools..."],
+        )
+        self.app.processEvents()
+        self.assertEqual(dlg.stage_stack.currentIndex(), 1)
+        self.assertEqual(len(dlg._live_row_widgets), 5)
+        for i in range(len(dlg._live_row_widgets) - 1):
+            self.assertLess(dlg._live_row_widgets[i].geometry().bottom(), dlg._live_row_widgets[i + 1].geometry().top())
+        self.assertGreaterEqual(dlg.log_view.height(), 120)
+        self.assertEqual(dlg.checklist_counter_chip.text(), "1/5 concluídos")
+
+        dlg._on_completed({"success": False, "cancelled": False, "error": "Falha de rede"})
+        self.app.processEvents()
+        self.assertTrue(dlg.error_banner.isVisible())
+        self.assertTrue(dlg.back_btn.isVisible())
+        self.assertEqual(dlg.back_btn.text(), "Voltar e ajustar")
+        self.assertTrue(dlg.start_btn.isVisible())
+        self.assertEqual(dlg.start_btn.text(), "Tentar novamente")
+
+        dlg._go_back_to_review()
+        self.app.processEvents()
+        self.assertEqual(dlg.stage_stack.currentIndex(), 0)
+        self.assertFalse(dlg.back_btn.isVisible())
+        self.assertEqual(dlg.start_btn.text(), "Baixar e configurar")
         dlg.close()
+
+    def test_environment_page_compact_buttons_no_clipping(self) -> None:
+        env_page = EnvironmentPage()
+        env_page.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        env_page.resize(840, 660)
+        env_page.show()
+        self.app.processEvents()
+        for btn in (
+            env_page.auto_setup_button,
+            env_page.jdk_button,
+            env_page.sdk_button,
+            env_page.packages_button,
+            env_page.dependencies_button,
+            env_page.prebuild_button,
+            env_page.report_button,
+        ):
+            self.assertGreater(btn.width(), 40)
+            self.assertLessEqual(btn.mapTo(env_page, btn.rect().bottomRight()).x(), env_page.width())
+        env_page.close()
 
     def test_sanitize_masks_posix_and_windows_paths(self) -> None:
         self.assertEqual(sanitize(r"C:\Users\Maria\Docs"), r"C:\Users\[usuario]\Docs")
         self.assertEqual(sanitize("/home/joao/repo"), "/home/[usuario]/repo")
+
+    def test_windows_batch_command_for_spaces_and_semicolons(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows-specific .bat command test")
+        spaced_dir = self.tmp_path / "coffe space test"
+        spaced_dir.mkdir(parents=True)
+        bat = spaced_dir / "echo_args.bat"
+        bat.write_text(
+            "@echo off\r\necho ARG1=%~1\r\necho ARG2=%~2\r\necho ARG3=%~3\r\necho ARG4=%~4\r\n",
+            encoding="ascii",
+        )
+        cmd = command_for(
+            bat,
+            [f"--sdk_root={spaced_dir}", "--install", "platforms;android-36", "build-tools;36.0.0"],
+        )
+        self.assertIsInstance(cmd, str)
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        self.assertIn(f"ARG1=--sdk_root={spaced_dir}", lines)
+        self.assertIn("ARG2=--install", lines)
+        self.assertIn("ARG3=platforms;android-36", lines)
+        self.assertIn("ARG4=build-tools;36.0.0", lines)
+        with self.assertRaises(ValueError):
+            command_for(bat, ["--install\ncalc"])
+        with self.assertRaises(ValueError):
+            command_for(bat, ["--install\rcalc"])
+
+    def test_legacy_toolchain_migration_and_sdk_completeness(self) -> None:
+        legacy_app_root = self.tmp_path / "LegacyCoffe"
+        legacy_tc = legacy_app_root / "toolchains"
+        (legacy_tc / "jdk-17" / "jdk-17.0.21" / "bin").mkdir(parents=True)
+        (legacy_tc / "jdk-17" / "jdk-17.0.21" / "bin" / "java.exe").write_text("", encoding="ascii")
+        sdk_root = legacy_tc / "android-sdk"
+        (sdk_root / "cmdline-tools" / "latest" / "bin").mkdir(parents=True)
+        (sdk_root / "cmdline-tools" / "latest" / "bin" / "sdkmanager.bat").write_text("@echo off\r\n", encoding="ascii")
+
+        new_tc = self.tmp_path / "CoffeApkBuilder" / "toolchains"
+        storage = StoragePaths(
+            legacy_app_root,
+            legacy_app_root / "logs",
+            legacy_app_root / "APKs",
+            legacy_app_root / "gradle-cache",
+            legacy_app_root / "history.sqlite3",
+            legacy_app_root / "preferences.json",
+            new_tc,
+        )
+        store = PreferencesStore(storage.preferences)
+        prefs = UserPreferences(
+            java_home=str(legacy_tc / "jdk-17" / "jdk-17.0.21"),
+            android_sdk=str(sdk_root),
+        )
+        store.save(prefs)
+
+        moved = migrate_legacy_toolchains(storage, prefs, store)
+        self.assertTrue(moved)
+        self.assertTrue((new_tc / "jdk-17" / "jdk-17.0.21" / "bin" / "java.exe").is_file())
+        self.assertTrue((new_tc / "android-sdk" / "cmdline-tools" / "latest" / "bin" / "sdkmanager.bat").is_file())
+        self.assertEqual(Path(prefs.android_sdk), new_tc / "android-sdk")
+        self.assertNotIn(" ", prefs.android_sdk.replace(str(self.tmp_path), ""))
+
+        # Empty android-sdk (only cmdline-tools, no platforms/ or build-tools/) must not pass diagnosis as ready
+        proj = self.tmp_path / "expo-app"
+        (proj / "android" / "app").mkdir(parents=True)
+        (proj / "package.json").write_text('{"name":"demo","dependencies":{"expo":"~57.0.0"}}', encoding="utf-8")
+        (proj / "android" / "settings.gradle").write_text("include ':app'\n", encoding="utf-8")
+        (proj / "android" / "app" / "build.gradle").write_text(
+            "android {\n    compileSdk rootProject.ext.compileSdkVersion\n}\n",
+            encoding="utf-8",
+        )
+        (proj / "android" / "gradlew.bat").write_text("@echo off\r\n", encoding="ascii")
+
+        report = diagnose(proj, prefs, managed_toolchains=new_tc)
+        checks = {c.key: c for c in report.checks}
+        self.assertEqual(checks["platform"].status, CheckStatus.MISSING)
+        self.assertTrue(checks["platform"].required)
+        self.assertEqual(checks["build-tools"].status, CheckStatus.MISSING)
+        self.assertTrue(checks["build-tools"].required)
+        self.assertFalse(report.can_build)
+
+        plan = build_provision_plan(report, new_tc)
+        self.assertTrue(any(p.startswith("platforms;android-") for p in plan.sdk_packages))
+        self.assertTrue(any(p.startswith("build-tools;") for p in plan.sdk_packages))
+        self.assertIn("platform-tools", plan.sdk_packages)
+        self.assertFalse(plan.need_cmdline_tools)
+
+    def test_sanitize_double_backslash_and_strip_ansi(self) -> None:
+        raw = r'"C:\\Users\\alisson.santos\\AppData\\Local\\CoffeApkBuilder\\sdk\\clang++.exe"'
+        self.assertNotIn("alisson.santos", sanitize(raw))
+        self.assertIn(r"C:\\Users\\[usuario]\\", sanitize(raw))
+        self.assertEqual(sanitize("C:/Users/Joao/repo"), "C:/Users/[usuario]/repo")
+        self.assertEqual(strip_ansi("\x1b[32m[ExpoRootProject]\x1b[0m ok"), "[ExpoRootProject] ok")
+
+    def test_clean_build_progress_caption_and_oom_diagnosis(self) -> None:
+        dash = DashboardPage()
+        dash.set_busy(True)
+        dash.set_build_progress("Downloading https://services.gradle.org/distributions/gradle-9.3.1-bin.zip")
+        self.assertEqual(dash.compiling_view.hero.footer_left.text(), "Baixando gradle-9.3.1-bin.zip...")
+
+        dash.set_build_progress(".............10%.............20%.............30%.............40%.............50%.............60%")
+        caption = dash.compiling_view.hero.footer_left.text()
+        self.assertNotIn("...10%", caption)
+        self.assertIn("60%", caption)
+        self.assertIn("%", dash.compiling_view.hero.footer_right.text())
+
+        dash.set_build_progress("[=========                              ] 25%")
+        self.assertNotIn("[===", dash.compiling_view.hero.footer_left.text())
+
+        dash.set_build_progress("> Task :expo-modules-core:buildCMakeRelWithDebInfo[arm64-v8a]")
+        self.assertIn(":expo-modules-core:buildCMakeRelWithDebInfo", dash.compiling_view.hero.footer_left.text())
+        self.assertGreaterEqual(dash._build_stage, 1)
+
+        oom_msg = BuildWorker._classify_error(
+            "LLVM ERROR: out of memory\nO arquivo de paginação é muito pequeno para que esta operação seja concluída.",
+            1,
+        )
+        self.assertIn("Modo econômico de memória", oom_msg)
+        dash.set_summary(oom_msg, "red")
+        self.assertEqual(dash.current_state, "failure")
+        self.assertEqual(resolve_build_parallelism("low"), (1, 1))
+        self.assertEqual(resolve_build_parallelism("auto", total_ram_gb=16.0), (2, 2))
+        self.assertEqual(resolve_build_parallelism("auto", total_ram_gb=32.0), (None, None))
+        self.assertEqual(resolve_build_parallelism("standard", total_ram_gb=8.0), (None, None))
+
+    def test_provision_log_persistence_dedup_and_dialog_buttons(self) -> None:
+        report = EnvironmentReport(
+            project_root=self.tmp_path,
+            project_name="Ciborgue",
+            expo_version="57.0.33",
+            package_manager="npm",
+            checks=(
+                ToolCheck("jdk", "JDK 17", CheckStatus.MISSING, "", "", "", "Baixar", True, "select:jdk"),
+            ),
+            disk_free={"C:": int(50 * 1024**3)},
+        )
+        plan = build_provision_plan(report, self.tmp_path / "toolchains")
+        logs_dir = self.tmp_path / "logs"
+        logger = configure_logging(logs_dir)
+        worker = ToolchainProvisionWorker(plan, self.tmp_path / "toolchains", license_accepted=True, logger=logger, log_directory=logs_dir)
+        emitted: list[str] = []
+        worker.output.connect(emitted.append)
+
+        worker._emit_output("Unzipping platforms/android-36... [################........................] 43% ( 44.0 MB/ 101.3 MB)")
+        worker._emit_output("Unzipping platforms/android-36... [################........................] 43% ( 44.0 MB/ 101.3 MB)")
+        worker._emit_output("Unzipping platforms/android-36... [##################......................] 43% ( 44.0 MB/ 101.3 MB)")
+        worker._emit_output("Install complete.")
+        self.assertEqual(len(emitted), 2)
+        self.assertIsNotNone(worker.log_path)
+        self.assertTrue(worker.log_path.is_file())
+        saved_lines = worker.log_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(saved_lines), 2)
+
+        dlg = ToolchainSetupDialog(plan, logger, theme="dark", reduced_motion=True, log_directory=logs_dir)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        dlg._log_path = worker.log_path
+        dlg.enter_live_stage_preview(
+            step_text="Instalando...",
+            detail_text="43%",
+            pct=43.0,
+            log_lines=emitted,
+        )
+        dlg._append_log_line("Install complete.")
+        self.app.processEvents()
+        self.assertTrue(dlg.open_log_btn.isEnabled())
+        self.assertTrue(dlg.save_log_btn.isEnabled())
+        dlg.close()
+
+    def test_short_gradle_cache_migration_and_max_path_diagnosis(self) -> None:
+        if os.name == "nt":
+            resolved = self._orig_resolve.__func__(StoragePaths)
+            self.assertEqual(resolved.gradle_cache.name, "cg")
+            self.assertNotIn(" ", str(resolved.gradle_cache))
+
+        legacy_root = self.tmp_path / "Coffe Expo Apk Builder"
+        legacy_cache = legacy_root / "gradle-cache"
+        (legacy_cache / "wrapper" / "dists").mkdir(parents=True)
+        (legacy_cache / "caches" / "9.3.1").mkdir(parents=True)
+        (legacy_cache / "caches" / "9.3.1" / "marker.txt").write_text("cached", encoding="utf-8")
+
+        short_cache = self.tmp_path / "cg"
+        storage = StoragePaths(
+            legacy_root,
+            legacy_root / "logs",
+            legacy_root / "APKs",
+            short_cache,
+            legacy_root / "history.sqlite3",
+            legacy_root / "preferences.json",
+            self.tmp_path / "tc",
+        )
+        prefs = UserPreferences()
+        self.assertTrue(migrate_legacy_gradle_cache(storage, prefs))
+        self.assertTrue((short_cache / "caches" / "9.3.1" / "marker.txt").is_file())
+        self.assertTrue((short_cache / "wrapper" / "dists").is_dir())
+
+        max_path_msg = BuildWorker._classify_error(
+            "ninja: error: Stat(C:/Users/[usuario]/.../GCTripwireContext.h): Filename longer than 260 characters",
+            1,
+        )
+        self.assertIn("260", max_path_msg)
+        dash = DashboardPage()
+        dash.set_summary(max_path_msg, "red")
+        self.assertEqual(dash.current_state, "failure")
+
+        if os.name == "nt":
+            proj = self.tmp_path / "expo-app"
+            (proj / "android" / "app").mkdir(parents=True)
+            (proj / "package.json").write_text('{"name":"demo","dependencies":{"expo":"~57.0.0"}}', encoding="utf-8")
+            (proj / "android" / "settings.gradle").write_text("include ':app'\n", encoding="utf-8")
+            (proj / "android" / "app" / "build.gradle").write_text("android { compileSdk 36 }\n", encoding="utf-8")
+            (proj / "android" / "gradlew.bat").write_text("@echo off\r\n", encoding="ascii")
+
+            long_cache = self.tmp_path / ("very-long-gradle-cache-folder-name-" * 2 + "cache")
+            report = diagnose(proj, prefs, managed_cache=long_cache, managed_toolchains=self.tmp_path / "tc")
+            path_check = next((c for c in report.checks if c.key == "path-length"), None)
+            self.assertIsNotNone(path_check)
+            assert path_check is not None
+            self.assertFalse(path_check.required)
+            self.assertEqual(path_check.status, CheckStatus.ACTION)
+
+    def test_dashboard_responsiveness_with_long_error_summary(self) -> None:
+        win = CoffeMainWindow()
+        win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        win.resize(1080, 700)
+        win.show()
+        self.app.processEvents()
+
+        long_err = (
+            "Caminho de arquivo excedeu o limite de 260 caracteres do Windows (MAX_PATH) no CMake/Ninja. "
+            "Use uma pasta curta para o cache Gradle em Configurações (ex.: %LOCALAPPDATA%\\cg ou C:\\cg) ou mova o projeto para um caminho mais curto."
+        )
+        win.dashboard.set_recent_runs([
+            {
+                "attempt_id": "7f7bd1abcdef",
+                "status": "failed",
+                "architecture": "arm64-v8a",
+                "started_at": "2026-12-01T14:00:00",
+                "error_summary": long_err,
+                "simulated": False,
+            },
+            {
+                "attempt_id": "95185efedcba",
+                "status": "failed",
+                "architecture": "arm64-v8a",
+                "started_at": "2026-12-01T12:00:00",
+                "error_summary": "A aplicação foi fechada antes desta tentativa terminar.",
+                "simulated": False,
+            },
+        ])
+        self.app.processEvents()
+
+        setup = win.dashboard.setup_view
+        right_edge = setup.disk_card.mapTo(win, setup.disk_card.rect().bottomRight()).x()
+        self.assertLessEqual(setup.width(), win.dashboard.width())
+        self.assertLessEqual(right_edge, win.width())
+        self.assertGreater(setup.disk_card.width(), 200)
+        win.close()
+
+    def test_provision_worker_handles_unexpected_exceptions_and_safe_dialog_close(self) -> None:
+        import http.client
+        from unittest import mock
+
+        report = EnvironmentReport(
+            project_root=self.tmp_path,
+            project_name="Ciborgue",
+            expo_version="57.0.33",
+            package_manager="npm",
+            checks=(
+                ToolCheck("jdk", "JDK 17", CheckStatus.MISSING, "", "", "", "Baixar", True, "select:jdk"),
+            ),
+            disk_free={"C:": int(50 * 1024**3)},
+        )
+        plan = build_provision_plan(report, self.tmp_path / "toolchains")
+        logs_dir = self.tmp_path / "logs"
+        logger = configure_logging(logs_dir)
+        worker = ToolchainProvisionWorker(
+            plan,
+            self.tmp_path / "toolchains",
+            license_accepted=True,
+            logger=logger,
+            log_directory=logs_dir,
+        )
+        results: list[dict] = []
+        worker.completed.connect(results.append)
+        with mock.patch(
+            "coffe_expo_apk_builder.services.toolchain_provisioner.fetch_temurin_jdk17_asset",
+            side_effect=KeyError("missing binary metadata"),
+        ):
+            worker.run()
+
+        self.assertEqual(len(results), 1)
+        self.assertFalse(results[0]["success"])
+        self.assertIn("missing binary metadata", results[0]["error"])
+        self.assertTrue(worker.log_path and worker.log_path.is_file())
+        self.assertIn("KeyError", worker.log_path.read_text(encoding="utf-8"))
+
+        class _TruncatedResp:
+            headers = {"Content-Length": "100"}
+
+            def __init__(self) -> None:
+                self._sent = False
+
+            def read(self, _n: int) -> bytes:
+                if not self._sent:
+                    self._sent = True
+                    return b"abc"
+                return b""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        with mock.patch("time.sleep", return_value=None):
+            with self.assertRaises(http.client.IncompleteRead):
+                worker._download_file(
+                    "https://api.adoptium.net/fake.zip",
+                    self.tmp_path / "toolchains" / "fake.zip",
+                    100,
+                    0.0,
+                    10.0,
+                    "JDK 17",
+                    opener=lambda *_a, **_kw: _TruncatedResp(),
+                )
+
+        from types import SimpleNamespace
+
+        with mock.patch(
+            "coffe_expo_apk_builder.ui.widgets.toolchain_setup_dialog.shutil.disk_usage",
+            return_value=SimpleNamespace(free=50 * 1024**3, total=100 * 1024**3, used=50 * 1024**3),
+        ):
+            dlg = ToolchainSetupDialog(plan, logger, theme="dark", reduced_motion=True, log_directory=logs_dir)
+            dlg.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            dlg.license_check.setChecked(True)
+            dlg.show()
+            dlg.stage_stack.setCurrentIndex(1)
+            self.app.processEvents()
+            dlg._is_running = True
+            dlg.reject()
+            self.assertTrue(dlg.isVisible())
+            self.assertEqual(dlg._pending_close_action, "reject")
+
+            dlg._pending_close_action = ""
+            dlg._on_completed(results[0])
+            self.app.processEvents()
+            self.assertTrue(dlg.isVisible())
+            self.assertTrue(dlg.error_banner.isVisible())
+            self.assertTrue(dlg.start_btn.isEnabled())
+            self.assertEqual(dlg.start_btn.text(), "Tentar novamente")
+            self.assertTrue(dlg.back_btn.isVisible())
+            dlg.close()
+
+    def test_sidebar_and_animated_stack_survive_repeated_animations(self) -> None:
+        from coffe_expo_apk_builder.ui.widgets.window_chrome import Sidebar
+
+        sidebar = Sidebar("0.1.0")
+        sidebar.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        sidebar.resize(232, 640)
+        sidebar.show()
+
+        stack = AnimatedStackedWidget(duration_ms=80, slide_px=6)
+        stack.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        stack.resize(400, 300)
+        for _ in range(4):
+            stack.addWidget(QWidget())
+        stack.show()
+        self.app.processEvents()
+
+        def pump_ms(ms: int) -> None:
+            loop = QEventLoop()
+            QTimer.singleShot(ms, loop.quit)
+            loop.exec()
+
+        for key, idx in (("environment", 1), ("builds", 2), ("settings", 3), ("overview", 0)):
+            sidebar.set_active(key)
+            stack.setCurrentIndexAnimated(idx)
+            pump_ms(260)
+
+        # Rapid overlapping interrupts + reduced_motion toggle must also succeed cleanly
+        sidebar.set_active("environment")
+        stack.setCurrentIndexAnimated(1)
+        self.app.processEvents()
+        sidebar.set_active("builds")
+        stack.setCurrentIndexAnimated(2)
+        sidebar.set_reduced_motion(True)
+        stack.set_reduced_motion(True)
+        self.assertEqual(stack.currentIndex(), 2)
+        self.assertEqual(sidebar._active_key, "builds")
+        sidebar.close()
+        stack.close()
+
+    def test_toolchain_setup_dialog_completion_ui_and_safe_subprocess_exit(self) -> None:
+        report = EnvironmentReport(
+            project_root=self.tmp_path,
+            project_name="Ciborgue",
+            expo_version="57.0.33",
+            package_manager="npm",
+            checks=(
+                ToolCheck("jdk", "JDK 17", CheckStatus.MISSING, "", "", "", "Baixar", True, "select:jdk"),
+            ),
+            disk_free={"C:": int(50 * 1024**3)},
+        )
+        plan = build_provision_plan(report, self.tmp_path / "toolchains")
+        logs_dir = self.tmp_path / "logs"
+        logger = configure_logging(logs_dir)
+
+        dlg = ToolchainSetupDialog(plan, logger, theme="dark", reduced_motion=True, log_directory=logs_dir)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        dlg.show()
+        dlg.stage_stack.setCurrentIndex(1)
+        dlg._append_log_line("JDK 17 selecionado e extraído com sucesso.")
+        dlg._on_completed({"success": True, "java_home": "C:/fake/jdk", "android_sdk": "C:/fake/sdk"})
+        self.app.processEvents()
+
+        self.assertTrue(dlg.isVisible())
+        self.assertTrue(dlg.finish_btn.isVisible())
+        self.assertTrue(dlg.finish_btn.isEnabled())
+        self.assertEqual(dlg.finish_btn.text(), "Concluir")
+        self.assertEqual(dlg.step_label.text(), "Ferramentas configuradas com sucesso")
+        self.assertFalse(dlg.start_btn.isVisible())
+        self.assertFalse(dlg.cancel_btn.isVisible())
+        self.assertFalse(dlg.back_btn.isVisible())
+        self.assertTrue(dlg.save_log_btn.isEnabled())
+
+        dlg.finish_btn.click()
+        self.app.processEvents()
+        self.assertEqual(dlg.result(), QDialog.DialogCode.Accepted)
+        dlg.close()
+
+        script = """
+import gc, logging, tempfile, time
+from pathlib import Path
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication, QMainWindow
+from coffe_expo_apk_builder.services.toolchain_provisioner import ProvisionItem, ProvisionPlan
+from coffe_expo_apk_builder.ui.widgets.toolchain_setup_dialog import ToolchainProvisionWorker, ToolchainSetupDialog
+
+SLEEP_AFTER_EMIT = __SLEEP__
+app = QApplication.instance() or QApplication([])
+win = QMainWindow()
+win.show()
+
+def fake_run(self):
+    self.completed.emit({'success': True, 'java_home': 'C:/fake/jdk', 'android_sdk': 'C:/fake/sdk', 'toolchains_root': 'C:/fake'})
+    if SLEEP_AFTER_EMIT:
+        time.sleep(SLEEP_AFTER_EMIT)
+
+ToolchainProvisionWorker.run = fake_run
+
+plan = ProvisionPlan(
+    toolchains_root=Path(tempfile.gettempdir()) / 'fake_tc',
+    need_jdk=True, need_cmdline_tools=False, sdk_packages=(),
+    existing_jdk_home=None, existing_sdk_root=None,
+    items=(ProvisionItem('jdk', 'JDK 17', 'desc', 100),),
+    total_estimated_mb=100, free_space_bytes=10_000_000_000,
+)
+
+def open_and_return():
+    dlg = ToolchainSetupDialog(plan, logging.getLogger('test'), theme='dark', reduced_motion=False, parent=win)
+    dlg.license_check.setChecked(True)
+    QTimer.singleShot(40, dlg._start_provision)
+    poll = QTimer(dlg)
+    def try_finish():
+        if dlg.finish_btn.isVisible() and dlg.finish_btn.isEnabled():
+            poll.stop()
+            dlg.finish_btn.click()
+    poll.timeout.connect(try_finish)
+    poll.start(20)
+    res = dlg.exec()
+    assert res == ToolchainSetupDialog.DialogCode.Accepted, f'unexpected result: {res}'
+
+QTimer.singleShot(10, lambda: (open_and_return(), gc.collect(), QTimer.singleShot(250, app.quit)))
+app.exec()
+print('CLEAN_EXIT')
+"""
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+        for sleep_val in ("0", "0.08"):
+            proc = subprocess.run(
+                [sys.executable, "-c", script.replace("__SLEEP__", sleep_val)],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(proc.returncode, 0, f"sleep={sleep_val} crashed: stderr={proc.stderr!r}")
+            self.assertIn("CLEAN_EXIT", proc.stdout)
+            self.assertNotIn("QThread: Destroyed while thread is still running", proc.stderr)
+
+    def test_v1_branding_icon_header_and_banner_ripple_animation(self) -> None:
+        from coffe_expo_apk_builder import __version__
+        from coffe_expo_apk_builder.ui.icons import BrandMark, render_brand_icon, render_brand_pixmap
+        from coffe_expo_apk_builder.ui.widgets.hero_banners import ProjectActiveBanner
+        from coffe_expo_apk_builder.ui.widgets.window_chrome import Sidebar
+
+        repo_root = Path(__file__).resolve().parents[1]
+        self.assertEqual(__version__, "1.0.0")
+        self.assertIn('version = "1.0.0"', (repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+
+        icon = render_brand_icon()
+        for sz in (16, 32, 128):
+            pm = icon.pixmap(sz, sz)
+            self.assertFalse(pm.isNull())
+            self.assertEqual(pm.width(), sz)
+        self.assertFalse(render_brand_pixmap(48).isNull())
+
+        mark = BrandMark(32)
+        mark.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        mark.show()
+        self.app.processEvents()
+        self.assertFalse(mark.grab().isNull())
+        mark.close()
+
+        sidebar = Sidebar(__version__)
+        sidebar.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        sidebar.show()
+        self.app.processEvents()
+        self.assertIn("Coffee", sidebar.brand_name.text())
+        self.assertNotIn("coffe.", sidebar.brand_name.text())
+        sidebar.close()
+
+        banner = ProjectActiveBanner()
+        banner.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        banner.resize(760, 96)
+        banner.show()
+        self.app.processEvents()
+        self.assertTrue(banner.is_animating)
+        initial_phase = banner._phase
+        loop = QEventLoop()
+        QTimer.singleShot(90, loop.quit)
+        loop.exec()
+        self.assertNotEqual(banner._phase, initial_phase)
+
+        banner.set_idle_motion(False)
+        self.assertFalse(banner.is_animating)
+        banner.set_idle_motion(True)
+        self.assertTrue(banner.is_animating)
+        banner.set_reduced_motion(True)
+        self.assertFalse(banner.is_animating)
+        banner.close()
+
+    def test_auto_update_service_semver_checksum_and_dialog(self) -> None:
+        from coffe_expo_apk_builder.services.update_service import (
+            download_and_verify_update,
+            is_newer_version,
+            parse_github_release_payload,
+            parse_semver,
+            parse_sha256_sums,
+        )
+        from coffe_expo_apk_builder.ui.widgets.update_dialog import UpdateDialog
+
+        self.assertEqual(parse_semver("v1.2.3"), (1, 2, 3))
+        self.assertTrue(is_newer_version("v1.1.0", "1.0.0"))
+        self.assertFalse(is_newer_version("v1.0.0", "1.0.0"))
+        self.assertEqual(
+            parse_sha256_sums(
+                f"{'a' * 64}  Coffee-Expo-Apk-Builder-Setup-1.1.0.exe\n",
+                "Coffee-Expo-Apk-Builder-Setup-1.1.0.exe",
+            ),
+            "a" * 64,
+        )
+
+        payload_bytes = b"fake-coffee-installer-binary-payload-v1.1.0"
+        good_sha = hashlib.sha256(payload_bytes).hexdigest()
+        sums_bytes = f"{good_sha}  Coffee-Expo-Apk-Builder-Setup-1.1.0.exe\n".encode("utf-8")
+
+        release = parse_github_release_payload(
+            {
+                "tag_name": "v1.1.0",
+                "name": "Coffee Expo Apk Builder v1.1.0",
+                "body": "Melhorias no build local.",
+                "html_url": "https://github.com/sAlly-19/Coffee-Expo-Apk-Builder/releases/tag/v1.1.0",
+                "published_at": "2026-12-10T10:00:00Z",
+                "assets": [
+                    {
+                        "name": "Coffee-Expo-Apk-Builder-Setup-1.1.0.exe",
+                        "browser_download_url": "https://github.com/sAlly-19/Coffee-Expo-Apk-Builder/releases/download/v1.1.0/Coffee-Expo-Apk-Builder-Setup-1.1.0.exe",
+                        "size": len(payload_bytes),
+                    },
+                    {
+                        "name": "SHA256SUMS.txt",
+                        "browser_download_url": "https://github.com/sAlly-19/Coffee-Expo-Apk-Builder/releases/download/v1.1.0/SHA256SUMS.txt",
+                        "size": len(sums_bytes),
+                    },
+                ],
+            },
+            "1.0.0",
+        )
+        self.assertTrue(release.update_available)
+        self.assertEqual(release.installer_name, "Coffee-Expo-Apk-Builder-Setup-1.1.0.exe")
+
+        class _MockResp:
+            def __init__(self, data: bytes) -> None:
+                self._data = data
+                self._pos = 0
+                self.headers = {"Content-Length": str(len(data))}
+
+            def read(self, n: int = -1) -> bytes:
+                if self._pos >= len(self._data):
+                    return b""
+                chunk = self._data[self._pos :] if n < 0 else self._data[self._pos : self._pos + n]
+                self._pos += len(chunk)
+                return chunk
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        def fake_opener(req, timeout=20):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            return _MockResp(sums_bytes if "SHA256SUMS" in url else payload_bytes)
+
+        updates_dir = self.tmp_path / "updates"
+        verified = download_and_verify_update(release, updates_dir, opener=fake_opener)
+        self.assertTrue(verified.is_file())
+        self.assertEqual(verified.read_bytes(), payload_bytes)
+
+        bad_sums = f"{'0' * 64}  Coffee-Expo-Apk-Builder-Setup-1.1.0.exe\n".encode("utf-8")
+        with self.assertRaises(ValueError):
+            download_and_verify_update(
+                release,
+                updates_dir / "bad",
+                opener=lambda req, timeout=20: _MockResp(bad_sums if "SHA256SUMS" in req.full_url else payload_bytes),
+            )
+        self.assertFalse((updates_dir / "bad" / "Coffee-Expo-Apk-Builder-Setup-1.1.0.exe.part").exists())
+
+        no_sum_release = parse_github_release_payload(
+            {
+                "tag_name": "v1.1.0",
+                "assets": [
+                    {
+                        "name": "Coffee-Expo-Apk-Builder-Setup-1.1.0.exe",
+                        "browser_download_url": "https://github.com/sAlly-19/Coffee-Expo-Apk-Builder/releases/download/v1.1.0/Coffee-Expo-Apk-Builder-Setup-1.1.0.exe",
+                    }
+                ],
+            },
+            "1.0.0",
+        )
+        with self.assertRaises(RuntimeError):
+            download_and_verify_update(no_sum_release, updates_dir / "nosum", opener=fake_opener)
+
+        logger = configure_logging(self.tmp_path / "upd_logs")
+        dlg_nosum = UpdateDialog(no_sum_release, updates_dir, logger, theme="light", reduced_motion=True)
+        dlg_nosum.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        dlg_nosum.show()
+        self.app.processEvents()
+        self.assertFalse(dlg_nosum.download_btn.isEnabled())
+        dlg_nosum.close()
+
+        dlg = UpdateDialog(release, updates_dir, logger, theme="dark", reduced_motion=True)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        dlg.show()
+        self.app.processEvents()
+        self.assertTrue(dlg.download_btn.isEnabled())
+        dlg._on_download_completed({"success": True, "path": str(verified), "cancelled": False, "error": ""})
+        self.app.processEvents()
+        self.assertTrue(dlg.install_btn.isVisible())
+        self.assertTrue(dlg.install_btn.isEnabled())
+        dlg.close()
+        for h in list(logger.handlers):
+            h.close()
+            logger.removeHandler(h)
+
+    def test_installer_assets_present_and_valid(self) -> None:
+        from PIL import Image
+
+        repo_root = Path(__file__).resolve().parents[1]
+        assets_dir = repo_root / "packaging" / "assets"
+        ico = assets_dir / "coffee-icon.ico"
+        sidebar = assets_dir / "wizard-sidebar.bmp"
+        header = assets_dir / "wizard-header.bmp"
+        self.assertTrue(ico.is_file())
+        self.assertTrue(sidebar.is_file())
+        self.assertTrue(header.is_file())
+        with Image.open(sidebar) as im_sb:
+            self.assertEqual(im_sb.size, (164, 314))
+        with Image.open(header) as im_hd:
+            self.assertEqual(im_hd.size, (55, 58))
+        with Image.open(ico) as im_ico:
+            self.assertEqual(im_ico.format, "ICO")
+        iss_text = (repo_root / "packaging" / "installer.iss").read_text(encoding="utf-8")
+        self.assertIn('#define MyAppVersion "1.0.0"', iss_text)
+        self.assertIn("BrazilianPortuguese.isl", iss_text)
 
 
 if __name__ == "__main__":
