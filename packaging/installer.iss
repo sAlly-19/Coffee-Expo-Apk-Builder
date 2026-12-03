@@ -2,7 +2,7 @@
 ; Café - Sistemas & Softwares
 
 #define MyAppName "Coffee Expo Apk Builder"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #define MyAppPublisher "Café - Sistemas & Softwares"
 #define MyAppURL "https://github.com/sAlly-19/Coffee-Expo-Apk-Builder"
 #define MyAppExeName "CoffeeExpoApkBuilder.exe"

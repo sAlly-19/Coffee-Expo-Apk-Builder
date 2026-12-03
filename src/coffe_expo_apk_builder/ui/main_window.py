@@ -10,7 +10,7 @@ from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QMainWindow, QVBoxLayout, QWidget
 
 from coffe_expo_apk_builder import __version__
-from coffe_expo_apk_builder.config import PreferencesStore, StoragePaths, migrate_legacy_gradle_cache, migrate_legacy_toolchains
+from coffe_expo_apk_builder.config import PreferencesStore, StoragePaths, migrate_legacy_gradle_cache, migrate_legacy_toolchains, preferred_short_gradle_cache
 from coffe_expo_apk_builder.domain.models import Architecture, EnvironmentReport
 from coffe_expo_apk_builder.infrastructure.history_store import HistoryStore
 from coffe_expo_apk_builder.infrastructure.logging_setup import configure_logging, log_event
@@ -155,6 +155,7 @@ class CoffeMainWindow(QMainWindow):
         self.dashboard.open_log.connect(self.env_controller.open_current_log)
         self.dashboard.setup_toolchain.connect(lambda: self.env_controller.open_toolchain_setup(auto_triggered=False))
         self.dashboard.low_memory_toggled.connect(lambda active: self.set_memory_mode("low" if active else "auto"))
+        self.dashboard.switch_cache_and_retry.connect(lambda: self.switch_gradle_cache_to_short_root(retry_build=True))
 
         self.builds_page.start_build.connect(self.build_controller.start_build)
         self.builds_page.cancel_build.connect(self.build_controller.cancel_active)
@@ -168,6 +169,8 @@ class CoffeMainWindow(QMainWindow):
         self.environment_page.prebuild.connect(self.build_controller.prebuild_android)
         self.environment_page.generate_report.connect(self.env_controller.generate_diagnostic_report)
         self.environment_page.refresh.connect(self.env_controller.refresh_diagnosis)
+        self.environment_page.use_short_cache.connect(lambda: self.switch_gradle_cache_to_short_root(retry_build=False))
+        self.environment_page.open_long_paths_guide.connect(self.env_controller.open_long_paths_guide)
 
         self.history_page.retry.connect(self.build_controller.retry_run)
         self.history_page.open_log.connect(self.env_controller.open_log_path)
@@ -270,6 +273,47 @@ class CoffeMainWindow(QMainWindow):
             self.settings_page.set_values(self.preferences, self.export_directory, self.effective_gradle_cache_dir(), self.effective_toolchains_dir())
             if self.project_root:
                 self.env_controller.refresh_diagnosis()
+
+    def switch_gradle_cache_to_short_root(self, *, retry_build: bool = False) -> bool:
+        """Switch GRADLE_USER_HOME to C:\\cg (or <ProjectDrive>:\\cg) and optionally retry the build."""
+        worker = self.build_controller.active_worker
+        if worker is not None and worker.isRunning():
+            self.notify("Aguarde a operação atual terminar antes de alterar o cache Gradle.", "amber")
+            return False
+        target = preferred_short_gradle_cache(self.project_root)
+        if target is None:
+            self.notify(
+                "Não há permissão de escrita na raiz do disco (ex.: C:\\cg). Selecione uma pasta curta em Configurações.",
+                "red",
+            )
+            return False
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            self.notify(f"Não foi possível preparar {target}: {error}", "red")
+            return False
+        self.preferences.gradle_cache_directory = "" if target == self.storage.gradle_cache else str(target)
+        self.preferences_store.save(self.preferences)
+        self.settings_page.set_values(
+            self.preferences,
+            self.export_directory,
+            self.effective_gradle_cache_dir(),
+            self.effective_toolchains_dir(),
+        )
+        log_event(
+            self.logger,
+            logging.INFO,
+            "preferences.gradle_cache_shortened",
+            operation="gradle_cache",
+            status="saved",
+            retry_build=retry_build,
+        )
+        self.notify(f"Cache Gradle alterado para {target}.", "green")
+        if retry_build and self.project_root:
+            self.build_controller.start_build()
+        elif self.project_root:
+            self.env_controller.refresh_diagnosis()
+        return True
 
     def _choose_directory(self, title: str, initial: Path) -> Path | None:
         return choose_directory(self, title, initial, theme=self.preferences.theme)

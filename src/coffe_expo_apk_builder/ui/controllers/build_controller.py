@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, QTimer
 
-from coffe_expo_apk_builder.config import resolve_build_parallelism
+from coffe_expo_apk_builder.config import preferred_short_gradle_cache, resolve_build_parallelism
 from coffe_expo_apk_builder.domain.models import Architecture, BuildRequest, BuildRun, RunStatus, utc_now
 from coffe_expo_apk_builder.infrastructure.logging_setup import log_event, sanitize, strip_ansi
 from coffe_expo_apk_builder.infrastructure.processes import child_environment
@@ -297,7 +297,13 @@ class BuildController(QObject):
         w.builds_page.set_busy(False)
         tone = "green" if run.status == RunStatus.SUCCESS else "amber" if run.status == RunStatus.CANCELLED else "red"
         summary = run.error_summary or ("Build concluído e APK validado." if run.status == RunStatus.SUCCESS else "Processo encerrado sem gerar APK validado.")
-        w.dashboard.set_summary(summary, tone)
+        error_kind = str(result.get("error_kind") or "")
+        short_target = ""
+        if run.status == RunStatus.FAILED:
+            candidate = preferred_short_gradle_cache(w.project_root)
+            if candidate is not None and candidate != w.effective_gradle_cache_dir():
+                short_target = str(candidate)
+        w.dashboard.set_summary(summary, tone, error_kind=error_kind, short_cache_target=short_target)
         if run.artifacts:
             w.last_artifact = run.artifacts[0]
             w.dashboard.set_artifact(w.last_artifact)

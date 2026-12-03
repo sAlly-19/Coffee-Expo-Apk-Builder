@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "coffe-expo-apk-builder"
-version = "1.0.0"
+version = "1.0.1"
 description = "Aplicativo desktop Windows para diagnosticar projetos Expo e gerar APKs localmente via Gradle Wrapper sem EAS ou Android Studio."
 readme = "README.md"
 license = { text = "MIT" }

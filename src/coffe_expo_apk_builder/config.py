@@ -100,7 +100,7 @@ class StoragePaths:
         if os.name == "nt":
             local_base = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
             toolchains = local_base / "CoffeApkBuilder" / "toolchains"
-            gradle_cache = local_base / "cg"
+            gradle_cache = resolve_default_gradle_cache(local_base)
         else:
             toolchains = root / "toolchains"
             gradle_cache = root / "gradle-cache"
@@ -146,6 +146,63 @@ class PreferencesStore:
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
+
+
+def is_directory_writable(target: Path) -> bool:
+    """Return True when target can be created and written without administrator privileges."""
+    existed = target.exists()
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        fd, probe_file = tempfile.mkstemp(prefix=".coffe-write-test-", dir=target)
+        os.close(fd)
+        os.unlink(probe_file)
+        if not existed:
+            try:
+                target.rmdir()
+            except OSError:
+                pass
+        return True
+    except OSError:
+        return False
+
+
+def _cache_has_existing_data(cache_dir: Path) -> bool:
+    if not cache_dir.is_dir():
+        return False
+    if (cache_dir / "caches").is_dir() or (cache_dir / "wrapper").is_dir():
+        return True
+    try:
+        return any(cache_dir.iterdir())
+    except OSError:
+        return False
+
+
+def resolve_default_gradle_cache(local_base: Path, *, probe_fn=None) -> Path:
+    """Prefer C:\\cg on Windows to prevent MAX_PATH (260 chars), preserving existing %LOCALAPPDATA%\\cg or falling back if unwritable."""
+    fallback = local_base / "cg"
+    preferred = Path("C:/cg")
+    if _cache_has_existing_data(fallback) and not _cache_has_existing_data(preferred):
+        return fallback
+    probe = probe_fn or is_directory_writable
+    if probe(preferred):
+        return preferred
+    return fallback
+
+
+def preferred_short_gradle_cache(project_root: Path | None = None, *, probe_fn=None) -> Path | None:
+    """Return the shortest writable root cache directory (C:\\cg or <ProjectDrive>:\\cg), or None when unwritable."""
+    if os.name != "nt":
+        return None
+    probe = probe_fn or is_directory_writable
+    candidates: list[Path] = [Path("C:/cg")]
+    if project_root is not None:
+        drive = (project_root.drive or "").strip()
+        if len(drive) >= 2 and drive.upper() != "C:":
+            candidates.append(Path(f"{drive}/cg"))
+    for candidate in candidates:
+        if probe(candidate):
+            return candidate
+    return None
 
 
 def migrate_legacy_toolchains(storage: StoragePaths, preferences: UserPreferences, store: PreferencesStore) -> bool:

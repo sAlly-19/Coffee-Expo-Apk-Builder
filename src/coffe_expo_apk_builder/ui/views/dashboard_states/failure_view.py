@@ -16,10 +16,12 @@ class FailureView(QWidget):
     retry_build = Signal()
     review_settings = Signal()
     open_log = Signal()
+    switch_cache_and_retry = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._theme = "dark"
+        self._has_max_path_fix = False
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(14)
@@ -97,6 +99,12 @@ class FailureView(QWidget):
         self.steps_layout.setSpacing(10)
         layout.addLayout(self.steps_layout)
 
+        self.max_path_fix_button = QPushButton("Mudar cache Gradle para C:\\cg e tentar novamente")
+        self.max_path_fix_button.setProperty("role", "primary")
+        self.max_path_fix_button.setVisible(False)
+        self.max_path_fix_button.clicked.connect(self.switch_cache_and_retry)
+        layout.addWidget(self.max_path_fix_button)
+
         self.retry_button = QPushButton("Tentar novamente →")
         self.retry_button.setProperty("role", "primary")
         self.retry_button.clicked.connect(self.retry_build)
@@ -112,6 +120,16 @@ class FailureView(QWidget):
             ("03", "Tente novamente após revisar o log", "O Gradle reutilizará tarefas incrementais quando possível."),
         ])
         return panel
+
+    def set_max_path_action(self, visible: bool, target_path: str = "C:\\cg") -> None:
+        """Show or hide the one-click MAX_PATH short-cache recovery CTA."""
+        self._has_max_path_fix = bool(visible)
+        self.max_path_fix_button.setText(f"Mudar cache Gradle para {target_path} e tentar novamente")
+        self.max_path_fix_button.setVisible(self._has_max_path_fix)
+        self.retry_button.setProperty("role", "" if self._has_max_path_fix else "primary")
+        self.retry_button.style().unpolish(self.retry_button)
+        self.retry_button.style().polish(self.retry_button)
+        self.set_theme(self._theme)
 
     def set_failure_context(self, headline_cause: str, detail: str) -> None:
         self.callout_title.setText(headline_cause)
@@ -155,7 +173,9 @@ class FailureView(QWidget):
         self.recovery_header.set_theme(theme)
         self.callout_icon.set_color(c["red"])
         self.callout_title.setStyleSheet(f"color: {c['red']}; font-size: 10pt; font-weight: 700;")
-        self.retry_button.setIcon(render_icon("refresh", 13, c["amber_text"], 1.8))
+        self.max_path_fix_button.setIcon(render_icon("folder", 13, c["amber_text"], 1.8))
+        retry_icon_color = c["sub"] if getattr(self, "_has_max_path_fix", False) else c["amber_text"]
+        self.retry_button.setIcon(render_icon("refresh", 13, retry_icon_color, 1.8))
         self.review_button.setIcon(render_icon("settings", 13, c["sub"], 1.7))
 
     @staticmethod

@@ -66,6 +66,7 @@ class EnvironmentReport:
     compile_sdk: str = ""
     build_tools: str = ""
     ndk_version: str = ""
+    windows_long_paths_enabled: bool | None = None
 
     @property
     def can_build(self) -> bool:

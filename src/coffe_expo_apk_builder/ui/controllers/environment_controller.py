@@ -20,6 +20,7 @@ from coffe_expo_apk_builder.services.setup_service import open_sdkmanager_instal
 from coffe_expo_apk_builder.services.toolchain_provisioner import build_provision_plan
 from coffe_expo_apk_builder.ui.components import ConfirmDialog
 from coffe_expo_apk_builder.ui.widgets.file_browser import choose_directory, choose_open_file, choose_save_file
+from coffe_expo_apk_builder.ui.widgets.long_paths_dialog import LongPathsDialog
 from coffe_expo_apk_builder.ui.widgets.toolchain_setup_dialog import ToolchainSetupDialog
 from coffe_expo_apk_builder.ui.workers import DevicesWorker, DiagnosisWorker, ValidationWorker
 
@@ -397,3 +398,52 @@ class EnvironmentController(QObject):
             return
         log_event(w.logger, logging.INFO, "diagnostic.exported", operation="diagnostic_report", status="success", filename=json_path.name)
         w.notify(f"Relatório sanitizado salvo em {json_path.name} e {txt_path.name}.", "green")
+
+    def open_long_paths_guide(self) -> None:
+        w = self.win
+        log_event(
+            w.logger,
+            logging.INFO,
+            "environment.long_paths_guide_opened",
+            operation="long_paths_guide",
+            status="opened",
+        )
+        dialog = LongPathsDialog(
+            theme=w.preferences.theme,
+            on_recheck=self._on_long_paths_rechecked,
+            on_copied=self._on_long_paths_copied,
+            parent=w,
+        )
+        dialog.exec()
+
+    def _on_long_paths_copied(self, label: str) -> None:
+        w = self.win
+        log_event(
+            w.logger,
+            logging.INFO,
+            "environment.long_paths_command_copied",
+            operation="long_paths_guide",
+            status="copied",
+            command_type=label,
+        )
+        w.notify(f"Comando {label} copiado para a área de transferência.", "blue")
+
+    def _on_long_paths_rechecked(self, enabled: bool) -> None:
+        w = self.win
+        log_event(
+            w.logger,
+            logging.INFO,
+            "environment.long_paths_rechecked",
+            operation="long_paths_guide",
+            status="enabled" if enabled else "disabled",
+            enabled=enabled,
+        )
+        w.environment_page.set_long_paths_enabled(enabled)
+        w.settings_page.set_values(
+            w.preferences,
+            w.export_directory,
+            w.effective_gradle_cache_dir(),
+            w.effective_toolchains_dir(),
+        )
+        if w.project_root:
+            self.refresh_diagnosis()

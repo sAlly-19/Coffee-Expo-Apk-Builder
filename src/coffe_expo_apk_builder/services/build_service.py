@@ -55,6 +55,7 @@ class BuildWorker(QThread):
         started = time.monotonic()
         exit_code: int | None = None
         summary = ""
+        error_kind = ""
         artifacts: list[ApkArtifact] = []
         try:
             self.logger.info("build.start attempt=%s project=%s architecture=%s", request.attempt_id, request.project_root.name, request.architecture.value)
@@ -73,7 +74,9 @@ class BuildWorker(QThread):
             if self._cancel_requested.is_set():
                 summary = "Build cancelado pelo usuário."
             elif exit_code != 0:
-                summary = self._classify_error("\n".join(self._output_lines), exit_code)
+                joined_output = "\n".join(self._output_lines)
+                error_kind = self._detect_error_kind(joined_output)
+                summary = self._classify_error(joined_output, exit_code)
             else:
                 output_directory = request.project_root / "android" / request.module / "build" / "outputs" / "apk"
                 candidates = sorted(output_directory.rglob("*.apk")) if output_directory.exists() else []
@@ -98,10 +101,18 @@ class BuildWorker(QThread):
         finally:
             elapsed = round(time.monotonic() - started, 3)
             self.logger.info("build.end attempt=%s exit=%s seconds=%s cancelled=%s", request.attempt_id, exit_code, elapsed, self._cancel_requested.is_set())
-            self.completed.emit({"exit_code": exit_code, "cancelled": self._cancel_requested.is_set(), "summary": summary, "artifacts": artifacts, "log_path": str(log_path), "elapsed": elapsed})
+            self.completed.emit({
+                "exit_code": exit_code,
+                "cancelled": self._cancel_requested.is_set(),
+                "summary": summary,
+                "error_kind": error_kind,
+                "artifacts": artifacts,
+                "log_path": str(log_path),
+                "elapsed": elapsed,
+            })
 
     @staticmethod
-    def _classify_error(output: str, exit_code: int) -> str:
+    def _detect_error_kind(output: str) -> str:
         text = output.casefold()
         if any(
             marker in text
@@ -112,10 +123,7 @@ class BuildWorker(QThread):
                 "path too long",
             )
         ):
-            return (
-                "Caminho de arquivo excedeu o limite de 260 caracteres do Windows (MAX_PATH) no CMake/Ninja. "
-                "Use uma pasta curta para o cache Gradle em Configurações (ex.: %LOCALAPPDATA%\\cg ou C:\\cg) ou mova o projeto para um caminho mais curto."
-            )
+            return "max_path"
         if any(
             marker in text
             for marker in (
@@ -128,18 +136,40 @@ class BuildWorker(QThread):
                 "cannot allocate memory",
             )
         ):
+            return "oom"
+        if "no space left" in text or "disk full" in text or "there is not enough space" in text:
+            return "disk_space"
+        if "unsupported class file major version" in text or "requires jdk" in text or "jdk 17" in text:
+            return "jdk"
+        if "sdk location not found" in text or "failed to find target" in text or ("ndk" in text and "not found" in text):
+            return "sdk"
+        if "could not resolve" in text or "could not download" in text or "failed to download" in text:
+            return "network"
+        if "corrupt" in text and ("cache" in text or "zip" in text):
+            return "corrupt_cache"
+        return "generic"
+
+    @classmethod
+    def _classify_error(cls, output: str, exit_code: int) -> str:
+        kind = cls._detect_error_kind(output)
+        if kind == "max_path":
+            return (
+                "Caminho de arquivo excedeu o limite de 260 caracteres do Windows (MAX_PATH) no CMake/Ninja. "
+                "Mude o cache Gradle para C:\\cg (ou %LOCALAPPDATA%\\cg) e tente novamente."
+            )
+        if kind == "oom":
             return (
                 "Memória RAM ou arquivo de paginação do Windows insuficiente durante a compilação nativa C++ "
                 "(CMake/NDK). Ative o Modo econômico de memória e feche aplicativos pesados antes de tentar novamente."
             )
-        if "no space left" in text or "disk full" in text or "there is not enough space" in text:
+        if kind == "disk_space":
             return "Espaço insuficiente no volume usado pelo build. Libere espaço no volume indicado no diagnóstico."
-        if "unsupported class file major version" in text or "requires jdk" in text or "jdk 17" in text:
+        if kind == "jdk":
             return "JDK incompatível com o Gradle ou Android Gradle Plugin deste projeto. Selecione a versão exigida e tente novamente."
-        if "sdk location not found" in text or "failed to find target" in text or "ndk" in text and "not found" in text:
+        if kind == "sdk":
             return "Android SDK, plataforma ou NDK ausente. Confira o diagnóstico do ambiente."
-        if "could not resolve" in text or "could not download" in text or "failed to download" in text:
+        if kind == "network":
             return "Não foi possível baixar uma dependência. Verifique a conexão e tente novamente."
-        if "corrupt" in text and ("cache" in text or "zip" in text):
+        if kind == "corrupt_cache":
             return "O Gradle sinalizou possível cache corrompido. A limpeza dirigida deve ser confirmada em Preferências."
         return f"Falha de compilação na etapa reportada pelo Gradle (código {exit_code}). Abra o log completo para ver o primeiro erro."

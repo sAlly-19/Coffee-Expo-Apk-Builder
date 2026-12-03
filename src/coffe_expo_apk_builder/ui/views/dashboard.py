@@ -74,6 +74,7 @@ class DashboardPage(QWidget):
     open_log = Signal()
     setup_toolchain = Signal()
     low_memory_toggled = Signal(bool)
+    switch_cache_and_retry = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -160,6 +161,7 @@ class DashboardPage(QWidget):
         self.failure_view.retry_build.connect(self.start_build)
         self.failure_view.review_settings.connect(lambda: self._apply_state("setup"))
         self.failure_view.open_log.connect(self.open_log)
+        self.failure_view.switch_cache_and_retry.connect(self.switch_cache_and_retry)
 
         self.success_view.export_apk.connect(self.export_apk)
         self.success_view.open_artifact.connect(self.open_artifact)
@@ -352,7 +354,15 @@ class DashboardPage(QWidget):
         self.compiling_view.log_card.open_btn.setEnabled(True)
         self.failure_view.log_card.open_btn.setEnabled(True)
 
-    def set_summary(self, text: str, tone: str = "blue", build_result: bool = True) -> None:
+    def set_summary(
+        self,
+        text: str,
+        tone: str = "blue",
+        build_result: bool = True,
+        *,
+        error_kind: str = "",
+        short_cache_target: str = "C:\\cg",
+    ) -> None:
         if build_result and tone == "green":
             self.success_view.hero.configure(
                 tone="green",
@@ -383,13 +393,18 @@ class DashboardPage(QWidget):
             )
             self.failure_view.set_failure_context("Execução interrompida", text)
             lowered_err = text.casefold()
-            if "260" in lowered_err or "max_path" in lowered_err or "caminho de arquivo" in lowered_err:
+            is_max_path = (error_kind == "max_path") or (
+                "260" in lowered_err or "max_path" in lowered_err or "caminho de arquivo" in lowered_err
+            )
+            self.failure_view.set_max_path_action(is_max_path and bool(short_cache_target), short_cache_target or "C:\\cg")
+            if is_max_path:
+                target_label = short_cache_target or "C:\\cg"
                 self.failure_view.set_recovery_steps([
-                    ("01", "Use um cache Gradle curto em Configurações", "O padrão %LOCALAPPDATA%\\cg ou C:\\cg evita estourar o limite de 260 caracteres no Ninja."),
-                    ("02", "Mova o projeto para um caminho mais curto", "Por exemplo C:\\dev\\ciborgue-app, evitando subpastas longas na Área de Trabalho."),
-                    ("03", "Tente compilar novamente", "O CMake regenerará os caminhos curtos automaticamente e reutilizará o cache."),
+                    ("01", f"Mudar cache Gradle para {target_label}", "Encurta o caminho das dependências C++/Ninja para evitar o limite de 260 caracteres."),
+                    ("02", "Mova o projeto para uma pasta curta", "Ex.: C:\\dev\\meu-app, evitando subpastas na Área de Trabalho ou OneDrive."),
+                    ("03", "Tente compilar novamente", "O CMake regenerará os caminhos curtos e reutilizará os arquivos já baixados."),
                 ])
-            elif "memória" in lowered_err or "pagina" in lowered_err:
+            elif error_kind == "oom" or "memória" in lowered_err or "pagina" in lowered_err:
                 self.failure_view.set_recovery_steps([
                     ("01", "Ative o Modo econômico de memória", "Limita processos paralelos do Gradle e C++ para evitar pico de RAM."),
                     ("02", "Libere memória RAM ou arquivo de paginação", "Feche navegadores e IDEs pesados antes de recompilar módulos nativos."),

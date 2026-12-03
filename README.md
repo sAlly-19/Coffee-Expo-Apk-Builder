@@ -1,6 +1,6 @@
 # Coffee Expo Apk Builder
 
-**Versão 1.0.0** · Desenvolvido por **Café - Sistemas & Softwares**
+**Versão 1.0.1** · Desenvolvido por **Café - Sistemas & Softwares**
 
 Aplicativo desktop gratuito para **Windows** que diagnostica projetos Expo/React Native e gera **APKs Android reais localmente** usando o Gradle Wrapper do próprio projeto — sem depender do EAS Build na nuvem, sem filas, sem Android Studio e sem alterar variáveis de ambiente globais do sistema.
 
@@ -14,7 +14,8 @@ O **Coffee Expo Apk Builder** centraliza esse fluxo em uma interface desktop dir
 
 - **Provisionamento guiado e isolado:** baixa e auto-seleciona Eclipse Temurin JDK 17, Android SDK Command-Line Tools, `platform-tools`, `platforms` e `build-tools` exigidos pelo projeto dentro de `%LOCALAPPDATA%\CoffeApkBuilder\toolchains`.
 - **Proteção contra falhas comuns no Windows:**
-  - Cache Gradle curto gerenciado por padrão em `%LOCALAPPDATA%\cg` para evitar estouro de 260 caracteres (`MAX_PATH`) no CMake/Ninja.
+  - Cache Gradle curto gerenciado por padrão em `C:\cg` (com fallback automático para `%LOCALAPPDATA%\cg` caso falte permissão de escrita) + checagem de `LongPathsEnabled` no Windows e aviso preventivo na aba **Ambiente** para evitar estouro de 260 caracteres (`MAX_PATH`) no CMake/Ninja do React Native 0.86+.
+  - Detecção inteligente de `Filename longer than 260 characters` na tela de falha com botão direto **Mudar cache Gradle para `C:\cg` e tentar novamente**.
   - Controle de paralelismo por memória (`--max-workers` e `CMAKE_BUILD_PARALLEL_LEVEL`) para evitar quedas por falta de RAM ou arquivo de paginação em máquinas com 8–16 GB.
   - Invocação segura de scripts `.bat`/`.cmd` com suporte a espaços no caminho e UTF-8.
 - **Execução real e rastreável:** roda `android\gradlew.bat :app:assembleRelease` com acompanhamento incremental das etapas, cancelamento limpo da árvore de processos e logs estruturados sanitizados.
@@ -128,7 +129,7 @@ Todos os dados do aplicativo ficam isolados no perfil do usuário sem alterar va
 - `%LOCALAPPDATA%\Coffe\Coffe Expo Apk Builder\logs\<tentativa>.log`: saída completa de cada compilação ou provisionamento.
 - `%LOCALAPPDATA%\Coffe\Coffe Expo Apk Builder\updates\`: instaladores baixados e verificados por SHA-256.
 - `%LOCALAPPDATA%\CoffeApkBuilder\toolchains\`: JDK 17 e Android SDK gerenciados.
-- `%LOCALAPPDATA%\cg\`: cache Gradle curto dedicado para proteção contra `MAX_PATH`.
+- `C:\cg\` (ou `%LOCALAPPDATA%\cg\` como fallback): cache Gradle curto dedicado para proteção contra `MAX_PATH`.
 
 O botão **Gerar relatório de diagnóstico** exporta arquivos JSON/TXT sanitizados sem caminhos pessoais nem tokens.
 
@@ -137,7 +138,7 @@ O botão **Gerar relatório de diagnóstico** exporta arquivos JSON/TXT sanitiza
 ## Solução de problemas comuns
 
 - **Erro de memória / pagefile (`LLVM ERROR: out of memory`):** ative **Modo econômico de memória** na tela principal ou em **Configurações > Modo de memória do build** para limitar workers paralelos.
-- **Erro de caminho longo (`260` caracteres no CMake/Ninja):** mantenha o cache Gradle curto em `%LOCALAPPDATA%\cg` (ou `C:\cg`) e evite pastas de projeto excessivamente aninhadas.
+- **Erro de caminho longo (`Filename longer than 260 characters` no CMake/Ninja):** mantenha o cache Gradle curto em `C:\cg` (ou `%LOCALAPPDATA%\cg`) clicando no alerta da aba **Ambiente** ou no botão **Mudar cache Gradle para `C:\cg` e tentar novamente** na tela de falha, e evite pastas de projeto dentro da Área de Trabalho ou OneDrive.
 - **Dispositivo Android não aparece em Dispositivos:** confirme Depuração USB ativada no aparelho e aceite a chave RSA do ADB no celular após clicar em **Atualizar dispositivos**.
 
 ---

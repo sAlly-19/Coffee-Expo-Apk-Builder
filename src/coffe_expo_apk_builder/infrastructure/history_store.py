@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import json
 import os
 import sqlite3
@@ -21,12 +23,18 @@ class HistoryStore:
             connection.execute("CREATE INDEX IF NOT EXISTS idx_runs_started ON runs(started_at DESC)")
         self.reconcile_running()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """Open a WAL SQLite connection wrapped in a transaction and close it on exit."""
         connection = sqlite3.connect(self.database, timeout=10)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA journal_mode=WAL")
-        connection.execute("PRAGMA synchronous=FULL")
-        return connection
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA synchronous=FULL")
+            with connection:
+                yield connection
+        finally:
+            connection.close()
 
     def save(self, run: BuildRun) -> None:
         payload = json.dumps(run.to_record(), ensure_ascii=False)

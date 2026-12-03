@@ -14,6 +14,7 @@ import zipfile
 from pathlib import Path
 
 from PySide6.QtCore import QEventLoop, QTimer, Qt
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QWidget
 
 from coffe_expo_apk_builder.config import (
@@ -22,14 +23,20 @@ from coffe_expo_apk_builder.config import (
     UserPreferences,
     migrate_legacy_gradle_cache,
     migrate_legacy_toolchains,
+    preferred_short_gradle_cache,
     resolve_build_parallelism,
+    resolve_default_gradle_cache,
 )
 from coffe_expo_apk_builder.domain.models import CheckStatus, EnvironmentReport, ToolCheck
 from coffe_expo_apk_builder.infrastructure.diagnostic_report import export_diagnostic_report
 from coffe_expo_apk_builder.infrastructure.logging_setup import configure_logging, log_event, sanitize, strip_ansi
 from coffe_expo_apk_builder.infrastructure.processes import command_for
 from coffe_expo_apk_builder.services.build_service import BuildWorker
-from coffe_expo_apk_builder.services.environment_service import diagnose
+from coffe_expo_apk_builder.services.environment_service import (
+    WINDOWS_LONG_PATHS_POWERSHELL_CMD,
+    WINDOWS_LONG_PATHS_REG_CMD,
+    diagnose,
+)
 from coffe_expo_apk_builder.services.project_inspector import inspect_project
 from coffe_expo_apk_builder.services.toolchain_provisioner import (
     ToolchainProvisionWorker,
@@ -45,6 +52,7 @@ from coffe_expo_apk_builder.ui.views.dashboard import DashboardPage
 from coffe_expo_apk_builder.ui.views.secondary_pages import EnvironmentPage
 from coffe_expo_apk_builder.ui.widgets.animated_stack import AnimatedStackedWidget
 from coffe_expo_apk_builder.ui.widgets.file_browser import FileBrowserDialog
+from coffe_expo_apk_builder.ui.widgets.long_paths_dialog import LongPathsDialog
 from coffe_expo_apk_builder.ui.widgets.toolchain_setup_dialog import ToolchainSetupDialog
 
 
@@ -429,8 +437,30 @@ class CafeStandardTests(unittest.TestCase):
         env_page.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
         env_page.resize(840, 660)
         env_page.show()
+        env_page.set_report(
+            EnvironmentReport(
+                project_root=Path("C:/Users/dev/OneDrive/Desktop/meu-app"),
+                project_name="meu-app",
+                expo_version="57",
+                package_manager="npm",
+                checks=(
+                    ToolCheck(
+                        "path-length",
+                        "Cache Gradle (MAX_PATH)",
+                        CheckStatus.ACTION,
+                        version="275 chars",
+                        path="C:/Users/dev/AppData/Local/cg",
+                        source="LongPathsEnabled=0",
+                        detail="Caminho longo no cache Gradle.",
+                        required=False,
+                        action="use_short_cache",
+                    ),
+                ),
+                windows_long_paths_enabled=False,
+            )
+        )
         self.app.processEvents()
-        for btn in (
+        buttons = [
             env_page.auto_setup_button,
             env_page.jdk_button,
             env_page.sdk_button,
@@ -438,7 +468,10 @@ class CafeStandardTests(unittest.TestCase):
             env_page.dependencies_button,
             env_page.prebuild_button,
             env_page.report_button,
-        ):
+        ]
+        if os.name == "nt":
+            buttons.extend([env_page.long_paths_button, env_page.use_short_cache_btn, env_page.banner_long_paths_btn])
+        for btn in buttons:
             self.assertGreater(btn.width(), 40)
             self.assertLessEqual(btn.mapTo(env_page, btn.rect().bottomRight()).x(), env_page.width())
         env_page.close()
@@ -658,12 +691,13 @@ class CafeStandardTests(unittest.TestCase):
             (proj / "android" / "gradlew.bat").write_text("@echo off\r\n", encoding="ascii")
 
             long_cache = self.tmp_path / ("very-long-gradle-cache-folder-name-" * 2 + "cache")
-            report = diagnose(proj, prefs, managed_cache=long_cache, managed_toolchains=self.tmp_path / "tc")
+            report = diagnose(proj, prefs, managed_cache=long_cache, managed_toolchains=self.tmp_path / "tc", long_paths_enabled=False)
             path_check = next((c for c in report.checks if c.key == "path-length"), None)
             self.assertIsNotNone(path_check)
             assert path_check is not None
             self.assertFalse(path_check.required)
             self.assertEqual(path_check.status, CheckStatus.ACTION)
+            self.assertEqual(path_check.action, "use_short_cache")
 
     def test_dashboard_responsiveness_with_long_error_summary(self) -> None:
         win = CoffeMainWindow()
@@ -941,8 +975,8 @@ print('CLEAN_EXIT')
         from coffe_expo_apk_builder.ui.widgets.window_chrome import Sidebar
 
         repo_root = Path(__file__).resolve().parents[1]
-        self.assertEqual(__version__, "1.0.0")
-        self.assertIn('version = "1.0.0"', (repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(__version__, "1.0.1")
+        self.assertIn('version = "1.0.1"', (repo_root / "pyproject.toml").read_text(encoding="utf-8"))
 
         icon = render_brand_icon()
         for sz in (16, 32, 128):
@@ -1128,8 +1162,190 @@ print('CLEAN_EXIT')
         with Image.open(ico) as im_ico:
             self.assertEqual(im_ico.format, "ICO")
         iss_text = (repo_root / "packaging" / "installer.iss").read_text(encoding="utf-8")
-        self.assertIn('#define MyAppVersion "1.0.0"', iss_text)
+        self.assertIn('#define MyAppVersion "1.0.1"', iss_text)
         self.assertIn("BrazilianPortuguese.isl", iss_text)
+
+    def test_max_path_c_cg_default_registry_env_banner_and_failure_retry(self) -> None:
+        from unittest import mock
+
+        local_empty = self.tmp_path / "local_empty"
+        local_empty.mkdir()
+        self.assertEqual(resolve_default_gradle_cache(local_empty, probe_fn=lambda _p: True), Path("C:/cg"))
+        self.assertEqual(resolve_default_gradle_cache(local_empty, probe_fn=lambda _p: False), local_empty / "cg")
+
+        local_populated = self.tmp_path / "local_pop"
+        (local_populated / "cg" / "caches").mkdir(parents=True)
+        with mock.patch("coffe_expo_apk_builder.config._cache_has_existing_data", side_effect=lambda p: p == local_populated / "cg"):
+            self.assertEqual(resolve_default_gradle_cache(local_populated, probe_fn=lambda _p: True), local_populated / "cg")
+
+        if os.name == "nt":
+            self.assertEqual(
+                preferred_short_gradle_cache(Path("D:/Projetos/app"), probe_fn=lambda p: str(p).startswith("D:")),
+                Path("D:/cg"),
+            )
+
+        self.assertEqual(
+            BuildWorker._detect_error_kind("ninja: error: Stat(...): Filename longer than 260 characters"),
+            "max_path",
+        )
+
+        # Preventive MAX_PATH checks (cache + 230 > 255 & deep Desktop/OneDrive project)
+        deep_proj = self.tmp_path / "OneDrive" / "Desktop" / "meu-app-expo"
+        (deep_proj / "android" / "app").mkdir(parents=True)
+        (deep_proj / "package.json").write_text('{"name":"demo","dependencies":{"expo":"~57.0.0"}}', encoding="utf-8")
+        (deep_proj / "android" / "settings.gradle").write_text("include ':app'\n", encoding="utf-8")
+        (deep_proj / "android" / "app" / "build.gradle").write_text("android { compileSdk 36 }\n", encoding="utf-8")
+        (deep_proj / "android" / "gradlew.bat").write_text("@echo off\r\n", encoding="ascii")
+
+        prefs = UserPreferences()
+        long_cache = self.tmp_path / "Users" / "developer" / "AppData" / "Local" / "gradle-cache-long"
+        rep_warn = diagnose(deep_proj, prefs, managed_cache=long_cache, long_paths_enabled=False)
+        if os.name == "nt":
+            keys = {c.key for c in rep_warn.checks}
+            self.assertIn("path-length", keys)
+            self.assertIn("project-path-length", keys)
+
+            rep_long_enabled = diagnose(deep_proj, prefs, managed_cache=long_cache, long_paths_enabled=True)
+            self.assertNotIn("path-length", {c.key for c in rep_long_enabled.checks})
+            self.assertNotIn("project-path-length", {c.key for c in rep_long_enabled.checks})
+
+            rep_short_cache = diagnose(deep_proj, prefs, managed_cache=Path("C:/cg"), long_paths_enabled=False)
+            self.assertNotIn("path-length", {c.key for c in rep_short_cache.checks})
+
+        env_page = EnvironmentPage()
+        env_page.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        env_page.show()
+        env_page.set_report(rep_warn)
+        self.app.processEvents()
+        if os.name == "nt":
+            self.assertTrue(env_page.max_path_banner.isVisible())
+            self.assertTrue(env_page.use_short_cache_btn.isVisible())
+            env_page.set_theme("light")
+            self.app.processEvents()
+            self.assertTrue(env_page.max_path_banner.isVisible())
+            env_page.set_report(
+                EnvironmentReport(
+                    project_root=Path("C:/dev/app"),
+                    project_name="app",
+                    expo_version="57",
+                    package_manager="npm",
+                    checks=(ToolCheck("node", "Node.js", CheckStatus.READY, "v22", "PATH", "Sistema", "OK", True),),
+                )
+            )
+            self.app.processEvents()
+            self.assertFalse(env_page.max_path_banner.isVisible())
+        env_page.close()
+
+        # FailureView one-click recovery CTA + MainWindow switch_gradle_cache_to_short_root
+        win = CoffeMainWindow()
+        win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        win.show()
+        short_dest = self.tmp_path / "short_cg"
+        with (
+            mock.patch("coffe_expo_apk_builder.ui.main_window.preferred_short_gradle_cache", return_value=short_dest),
+            mock.patch.object(win.build_controller, "start_build") as mock_retry,
+        ):
+            win.project_root = deep_proj
+            win.dashboard.set_summary("Erro 260 caracteres", "red", error_kind="max_path", short_cache_target="C:\\cg")
+            self.app.processEvents()
+            self.assertTrue(win.dashboard.failure_view.max_path_fix_button.isVisible())
+            self.assertIn("C:\\cg", win.dashboard.failure_view.max_path_fix_button.text())
+
+            win.dashboard.failure_view.max_path_fix_button.click()
+            self.app.processEvents()
+            self.assertEqual(win.preferences.gradle_cache_directory, str(short_dest))
+            mock_retry.assert_called_once()
+        win.close()
+
+    def test_long_paths_guide_dialog_and_environment_buttons(self) -> None:
+        env_page = EnvironmentPage()
+        env_page.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        env_page.show()
+
+        warn_report = EnvironmentReport(
+            project_root=Path("C:/Users/dev/OneDrive/Desktop/meu-app"),
+            project_name="meu-app",
+            expo_version="57",
+            package_manager="npm",
+            checks=(
+                ToolCheck(
+                    "path-length",
+                    "Cache Gradle (MAX_PATH)",
+                    CheckStatus.ACTION,
+                    detail="Caminho longo no cache.",
+                    required=False,
+                    action="use_short_cache",
+                ),
+            ),
+            windows_long_paths_enabled=False,
+        )
+        env_page.set_report(warn_report)
+        self.app.processEvents()
+        if os.name == "nt":
+            self.assertTrue(env_page.long_paths_button.isVisible())
+            self.assertTrue(env_page.banner_long_paths_btn.isVisible())
+
+            # Without warnings while LongPathsEnabled=False: action-bar guide button stays visible, banner hidden
+            env_page.set_report(
+                EnvironmentReport(
+                    project_root=Path("C:/dev/app"),
+                    project_name="app",
+                    expo_version="57",
+                    package_manager="npm",
+                    checks=(),
+                    windows_long_paths_enabled=False,
+                )
+            )
+            self.app.processEvents()
+            self.assertTrue(env_page.long_paths_button.isVisible())
+            self.assertFalse(env_page.banner_long_paths_btn.isVisible())
+
+            # When LongPathsEnabled=True: both buttons hidden
+            env_page.set_report(
+                EnvironmentReport(
+                    project_root=Path("C:/dev/app"),
+                    project_name="app",
+                    expo_version="57",
+                    package_manager="npm",
+                    checks=(),
+                    windows_long_paths_enabled=True,
+                )
+            )
+            self.app.processEvents()
+            self.assertFalse(env_page.long_paths_button.isVisible())
+            self.assertFalse(env_page.banner_long_paths_btn.isVisible())
+        env_page.close()
+
+        state = {"enabled": False}
+        rechecks: list[bool] = []
+        dlg = LongPathsDialog(
+            theme="dark",
+            check_fn=lambda: state["enabled"],
+            on_recheck=lambda enabled: rechecks.append(enabled),
+        )
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        dlg.show()
+        self.app.processEvents()
+        self.assertEqual(dlg.status_chip.text(), "Desativado")
+        self.assertIn(WINDOWS_LONG_PATHS_POWERSHELL_CMD, dlg.powershell_box.toPlainText())
+        self.assertIn(WINDOWS_LONG_PATHS_REG_CMD, dlg.reg_box.toPlainText())
+
+        dlg.copy_powershell_btn.click()
+        self.app.processEvents()
+        self.assertEqual(QGuiApplication.clipboard().text(), WINDOWS_LONG_PATHS_POWERSHELL_CMD)
+
+        dlg.copy_reg_btn.click()
+        self.app.processEvents()
+        self.assertEqual(QGuiApplication.clipboard().text(), WINDOWS_LONG_PATHS_REG_CMD)
+
+        dlg.set_theme("light")
+        self.app.processEvents()
+        state["enabled"] = True
+        dlg.recheck_btn.click()
+        self.app.processEvents()
+        self.assertEqual(dlg.status_chip.text(), "Ativado")
+        self.assertEqual(rechecks, [True])
+        dlg.close()
 
 
 if __name__ == "__main__":

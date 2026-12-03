@@ -12,6 +12,52 @@ from coffe_expo_apk_builder.services.project_inspector import ProjectInfo, inspe
 from coffe_expo_apk_builder.infrastructure.processes import child_environment, command_for
 
 
+MAX_PATH_CACHE_MARGIN = 230
+MAX_PATH_SAFE_LIMIT = 255
+_RISKY_PATH_SEGMENTS = {"desktop", "área de trabalho", "area de trabalho"}
+WINDOWS_LONG_PATHS_POWERSHELL_CMD = (
+    "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem' "
+    "-Name 'LongPathsEnabled' -Value 1"
+)
+WINDOWS_LONG_PATHS_REG_CMD = (
+    'reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem" '
+    '/v LongPathsEnabled /t REG_DWORD /d 1 /f'
+)
+
+
+def is_windows_long_paths_enabled() -> bool:
+    """Return True outside Windows or when HKLM LongPathsEnabled equals 1."""
+    if os.name != "nt":
+        return True
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\FileSystem",
+            0,
+            winreg.KEY_READ,
+        ) as key:
+            value, _ = winreg.QueryValueEx(key, "LongPathsEnabled")
+            return bool(value == 1)
+    except OSError:
+        return False
+
+
+def _is_deep_or_risky_project_path(project_root: Path) -> tuple[bool, str]:
+    raw = str(project_root)
+    lowered_parts = [part.casefold() for part in project_root.parts]
+    has_risky_segment = any(
+        part in _RISKY_PATH_SEGMENTS or part.startswith("onedrive")
+        for part in lowered_parts
+    )
+    if has_risky_segment and len(raw) > 45:
+        return True, "Projeto está em Área de Trabalho/OneDrive, aumentando o risco de limite 260 caracteres."
+    if len(raw) > 60:
+        return True, f"Pasta do projeto longa ({len(raw)} caracteres) pode aproximar o CMake/Ninja do limite MAX_PATH."
+    return False, ""
+
+
 def _run_version(command: list[str], timeout: float = 5, env: dict[str, str] | None = None) -> tuple[str, int | None]:
     try:
         executable = Path(command[0])
@@ -170,6 +216,7 @@ def diagnose(
     managed_cache: Path | None = None,
     export_directory: Path | None = None,
     managed_toolchains: Path | None = None,
+    long_paths_enabled: bool | None = None,
 ) -> EnvironmentReport:
     toolchains_root = _resolve_toolchains_root(preferences, managed_cache, managed_toolchains)
     project = inspect_project(project_root)
@@ -276,24 +323,45 @@ def diagnose(
         blockers.append("Node.js não encontrado no PATH.")
 
     default_cache = (
-        Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "cg"
+        Path("C:/cg")
         if os.name == "nt"
         else Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Coffe" / "Coffe Expo Apk Builder" / "gradle-cache"
     )
     effective_cache = managed_cache or default_cache
+    long_paths_status: bool | None = None
     if os.name == "nt":
-        project_len = len(str(project.root))
+        long_paths = is_windows_long_paths_enabled() if long_paths_enabled is None else bool(long_paths_enabled)
+        long_paths_status = long_paths
         cache_len = len(str(effective_cache))
-        if project_len > 75 or cache_len > 55:
+        projected_len = cache_len + MAX_PATH_CACHE_MARGIN
+        if projected_len > MAX_PATH_SAFE_LIMIT and not long_paths:
             checks.append(
                 ToolCheck(
                     "path-length",
-                    "Comprimento de caminhos (Windows)",
+                    "Cache Gradle (MAX_PATH)",
                     CheckStatus.ACTION,
-                    version=f"Projeto {project_len} · Cache {cache_len} chars",
-                    path=str(effective_cache if cache_len > 55 else project.root),
+                    version=f"{cache_len} + {MAX_PATH_CACHE_MARGIN} = {projected_len} chars",
+                    path=str(effective_cache),
+                    source="LongPathsEnabled=0",
+                    detail=(
+                        f"O caminho de GRADLE_USER_HOME ({cache_len} chars) + headers React Native ({MAX_PATH_CACHE_MARGIN}) "
+                        "ultrapassa 255 caracteres sem LongPathsEnabled=1 no Windows. Recomenda-se mudar para C:\\cg."
+                    ),
+                    required=False,
+                    action="use_short_cache",
+                )
+            )
+        risky_proj, proj_reason = _is_deep_or_risky_project_path(project.root)
+        if risky_proj and not long_paths:
+            checks.append(
+                ToolCheck(
+                    "project-path-length",
+                    "Caminho do projeto (Windows)",
+                    CheckStatus.ACTION,
+                    version=f"{len(str(project.root))} chars",
+                    path=str(project.root),
                     source="Limite MAX_PATH (260)",
-                    detail="Caminho longo pode causar erro no CMake/Ninja (260 caracteres). Prefira pasta curta para o projeto ou troque o cache em Configurações.",
+                    detail=f"{proj_reason} Prefira uma pasta curta como C:\\dev\\{project.root.name}.",
                     required=False,
                 )
             )
@@ -321,4 +389,5 @@ def diagnose(
         project.compile_sdk,
         project.build_tools,
         project.ndk_version,
+        windows_long_paths_enabled=long_paths_status,
     )

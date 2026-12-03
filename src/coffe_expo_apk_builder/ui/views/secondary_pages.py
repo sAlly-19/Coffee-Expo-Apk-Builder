@@ -20,8 +20,13 @@ from PySide6.QtWidgets import (
 
 from coffe_expo_apk_builder import __version__
 from coffe_expo_apk_builder.domain.models import EnvironmentReport
+from coffe_expo_apk_builder.services.environment_service import (
+    MAX_PATH_CACHE_MARGIN,
+    MAX_PATH_SAFE_LIMIT,
+    is_windows_long_paths_enabled,
+)
 from coffe_expo_apk_builder.ui.components import CardHeader, Hairline, Panel, StatusChip
-from coffe_expo_apk_builder.ui.icons import render_icon
+from coffe_expo_apk_builder.ui.icons import Icon, render_icon
 from coffe_expo_apk_builder.ui.theme import PALETTES
 
 
@@ -54,10 +59,13 @@ class EnvironmentPage(QWidget):
     prebuild = Signal()
     generate_report = Signal()
     refresh = Signal()
+    use_short_cache = Signal()
+    open_long_paths_guide = Signal()
 
     def __init__(self) -> None:
         super().__init__()
         self._theme = "dark"
+        self._long_paths_enabled: bool | None = None
         root = QVBoxLayout(self)
         root.setContentsMargins(26, 18, 26, 22)
         root.setSpacing(14)
@@ -106,6 +114,41 @@ class EnvironmentPage(QWidget):
         self.blockers.setProperty("tone", "amber")
         layout.addWidget(self.blockers)
 
+        self.max_path_banner = QFrame()
+        self.max_path_banner.setObjectName("CalloutCard")
+        self.max_path_banner.setProperty("tone", "amber")
+        self.max_path_banner.setVisible(False)
+        mp_layout = QHBoxLayout(self.max_path_banner)
+        mp_layout.setContentsMargins(14, 10, 14, 10)
+        mp_layout.setSpacing(10)
+        self.max_path_icon = Icon("warning", 16)
+        mp_layout.addWidget(self.max_path_icon, 0, Qt.AlignmentFlag.AlignTop)
+        mp_text = QVBoxLayout()
+        mp_text.setSpacing(2)
+        self.max_path_title = QLabel("Alerta preventivo de MAX_PATH no Windows")
+        self.max_path_title.setStyleSheet("font-size: 9pt; font-weight: 700;")
+        self.max_path_detail = QLabel("")
+        self.max_path_detail.setProperty("role", "muted")
+        self.max_path_detail.setWordWrap(True)
+        mp_text.addWidget(self.max_path_title)
+        mp_text.addWidget(self.max_path_detail)
+        mp_layout.addLayout(mp_text, 1)
+        mp_actions_box = QWidget()
+        mp_actions = QHBoxLayout(mp_actions_box)
+        mp_actions.setContentsMargins(0, 0, 0, 0)
+        mp_actions.setSpacing(8)
+        self.use_short_cache_btn = QPushButton("Usar C:\\cg")
+        self.use_short_cache_btn.setProperty("role", "primary")
+        self.use_short_cache_btn.clicked.connect(self.use_short_cache)
+        self.banner_long_paths_btn = QPushButton("Ativar LongPaths")
+        self.banner_long_paths_btn.setToolTip("Abrir instruções e comandos para ativar LongPathsEnabled no Windows")
+        self.banner_long_paths_btn.setVisible(False)
+        self.banner_long_paths_btn.clicked.connect(self.open_long_paths_guide)
+        mp_actions.addWidget(self.use_short_cache_btn)
+        mp_actions.addWidget(self.banner_long_paths_btn)
+        mp_layout.addWidget(mp_actions_box, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self.max_path_banner)
+
         layout.addWidget(Hairline())
 
         actions_col = QVBoxLayout()
@@ -138,10 +181,14 @@ class EnvironmentPage(QWidget):
         self.dependencies_button.clicked.connect(self.prepare_dependencies)
         self.prebuild_button = QPushButton("Expo Prebuild")
         self.prebuild_button.clicked.connect(self.prebuild)
+        self.long_paths_button = QPushButton("Caminhos longos")
+        self.long_paths_button.setToolTip("Ver instruções para ativar LongPathsEnabled no registro do Windows")
+        self.long_paths_button.clicked.connect(self.open_long_paths_guide)
         self.report_button = QPushButton("Gerar relatório de diagnóstico")
         self.report_button.clicked.connect(self.generate_report)
         project_row.addWidget(self.dependencies_button)
         project_row.addWidget(self.prebuild_button)
+        project_row.addWidget(self.long_paths_button)
         project_row.addStretch(1)
         project_row.addWidget(self.report_button)
 
@@ -151,6 +198,16 @@ class EnvironmentPage(QWidget):
 
         root.addWidget(panel, 1)
         self.set_theme("dark")
+        self.set_long_paths_enabled(is_windows_long_paths_enabled() if os.name == "nt" else None)
+
+    def set_long_paths_enabled(self, enabled: bool | None) -> None:
+        self._long_paths_enabled = enabled
+        show_guide = os.name == "nt" and enabled is False
+        self.long_paths_button.setVisible(show_guide)
+        if not self.max_path_banner.isHidden():
+            self.banner_long_paths_btn.setVisible(show_guide)
+        elif not show_guide:
+            self.banner_long_paths_btn.setVisible(False)
 
     def set_report(self, report: EnvironmentReport) -> None:
         self.project_label.setText(f"{report.project_name} · Expo {report.expo_version} · {report.project_root}")
@@ -187,6 +244,26 @@ class EnvironmentPage(QWidget):
         self.packages_button.setEnabled(any(check.action == "sdkmanager" for check in report.checks))
         self.prebuild_button.setEnabled(not report.project_root.joinpath("android").exists())
 
+        long_paths_state = (
+            report.windows_long_paths_enabled
+            if report.windows_long_paths_enabled is not None
+            else (is_windows_long_paths_enabled() if os.name == "nt" else None)
+        )
+        self.set_long_paths_enabled(long_paths_state)
+
+        cache_path_check = next((check for check in report.checks if check.key == "path-length"), None)
+        proj_path_check = next((check for check in report.checks if check.key == "project-path-length"), None)
+        warnings = [check.detail for check in (cache_path_check, proj_path_check) if check and check.detail]
+        if warnings:
+            self.max_path_detail.setText(" ".join(warnings))
+            self.use_short_cache_btn.setVisible(bool(cache_path_check and cache_path_check.action == "use_short_cache"))
+            self.banner_long_paths_btn.setVisible(os.name == "nt" and self._long_paths_enabled is False)
+            self.max_path_banner.setVisible(True)
+        else:
+            self.max_path_banner.setVisible(False)
+            self.use_short_cache_btn.setVisible(False)
+            self.banner_long_paths_btn.setVisible(False)
+
     def set_theme(self, theme: str) -> None:
         self._theme = theme
         c = PALETTES.get(theme, PALETTES["dark"])
@@ -194,6 +271,11 @@ class EnvironmentPage(QWidget):
         self.refresh_button.setIcon(render_icon("refresh", 13, c["sub"], 1.7))
         self.auto_setup_button.setIcon(render_icon("download", 13, c["amber_text"], 1.8))
         self.report_button.setIcon(render_icon("download", 13, c["sub"], 1.7))
+        self.long_paths_button.setIcon(render_icon("terminal", 13, c["sub"], 1.7))
+        self.max_path_icon.set_color(c["amber"])
+        self.max_path_title.setStyleSheet(f"color: {c['amber']}; font-size: 9pt; font-weight: 700;")
+        self.use_short_cache_btn.setIcon(render_icon("folder", 13, c["amber_text"], 1.8))
+        self.banner_long_paths_btn.setIcon(render_icon("terminal", 13, c["amber"], 1.7))
 
 
 class HistoryPage(QWidget):
@@ -624,7 +706,7 @@ class SettingsPage(QWidget):
         layout.addWidget(cache_bar)
 
         self.cache_path_warning = QLabel(
-            "Aviso Windows (MAX_PATH): esta pasta do cache Gradle é longa (>55 caracteres) e pode causar erro no CMake/Ninja (limite de 260 caracteres). Prefira %LOCALAPPDATA%\\cg ou C:\\cg."
+            "Aviso Windows (MAX_PATH): o caminho do cache Gradle + 230 caracteres ultrapassa 255 sem LongPathsEnabled=1 e pode causar erro no CMake/Ninja. Prefira C:\\cg (ou %LOCALAPPDATA%\\cg)."
         )
         self.cache_path_warning.setProperty("tone", "amber")
         self.cache_path_warning.setWordWrap(True)
@@ -740,7 +822,11 @@ class SettingsPage(QWidget):
         resolved_toolchains = preferences.toolchains_directory or (str(toolchains_directory) if toolchains_directory else "padrão do aplicativo")
         self.toolchains_path.setText(f"Ferramentas gerenciadas: {resolved_toolchains}")
         self.cache_path.setText(f"Cache Gradle gerenciado: {gradle_cache}")
-        self.cache_path_warning.setVisible(os.name == "nt" and len(str(gradle_cache)) > 55)
+        self.cache_path_warning.setVisible(
+            os.name == "nt"
+            and (len(str(gradle_cache)) + MAX_PATH_CACHE_MARGIN > MAX_PATH_SAFE_LIMIT)
+            and not is_windows_long_paths_enabled()
+        )
         self.dark_button.setChecked(preferences.theme == "dark")
         self.light_button.setChecked(preferences.theme == "light")
         self.arm64_button.setChecked(preferences.architecture == "arm64-v8a")
